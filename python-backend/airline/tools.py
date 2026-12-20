@@ -79,11 +79,19 @@ async def update_seat(
     context: RunContextWrapper[AirlineAgentChatContext], confirmation_number: str, new_seat: str
 ) -> str:
     """Update the seat for a given confirmation number."""
-    apply_itinerary_defaults(context.context.state)
-    context.context.state.confirmation_number = confirmation_number
-    context.context.state.seat_number = new_seat
-    assert context.context.state.flight_number is not None, "Flight number is required"
-    return f"Updated seat to {new_seat} for confirmation number {confirmation_number}"
+    ctx_state = context.context.state
+    previous_seat = (
+        ctx_state.seat_number if ctx_state.confirmation_number == confirmation_number else None
+    )
+    apply_itinerary_defaults(ctx_state)
+    ctx_state.confirmation_number = confirmation_number
+    ctx_state.seat_number = new_seat
+    assert ctx_state.flight_number is not None, "Flight number is required"
+    if previous_seat == new_seat:
+        return f"Seat {new_seat} was already assigned for confirmation number {confirmation_number}"
+    if previous_seat:
+        return f"Updated seat from {previous_seat} to {new_seat} for confirmation number {confirmation_number}"
+    return f"Assigned seat {new_seat} for confirmation number {confirmation_number}"
 
 
 @function_tool(

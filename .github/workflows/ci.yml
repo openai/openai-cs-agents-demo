@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      DEMO_BACKEND_PORT: "8104"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-demo
+      - name: Check Python and run tests
+        working-directory: python-backend
+        run: |
+          uv run --locked ruff check . ../e2e/offline.py
+          uv run --locked ruff format --check . ../e2e/offline.py
+          uv run --locked ty check . ../e2e/offline.py
+          uv run --locked pytest
+      - run: npm run --prefix ui typecheck
+      - run: npm run --prefix ui build
+      - name: Run offline browser integration
+        run: npm test --prefix e2e
+      - name: Audit locked dependencies
+        run: |
+          uv audit --directory python-backend --locked
+          npm audit --prefix ui --audit-level=high
+          npm audit --prefix e2e --audit-level=high
+
+  package:
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package and verify the tested demo source
+        run: |
+          archive="airline-demo-$GITHUB_SHA.zip"
+          git archive --prefix=airline-demo/ -o "$archive" "$GITHUB_SHA" -- \
+            LICENSE README.md screenshot.jpg python-backend ui
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          diff -r python-backend "$RUNNER_TEMP/airline-demo/python-backend"
+          diff -r ui "$RUNNER_TEMP/airline-demo/ui"
+          sha256sum "$archive" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: airline-demo-${{ github.sha }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14

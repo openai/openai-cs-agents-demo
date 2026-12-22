@@ -1,0 +1,44 @@
+name: Live ChatKit smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_tokens:
+        description: Spend OpenAI API tokens on two synthetic browser tests
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    if: github.ref == 'refs/heads/main' && inputs.use_tokens
+    environment: live-browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-demo
+      - run: npm run --prefix ui build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+          DEMO_BACKEND_PORT: "8104"
+      - name: Run live browser tests
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_AGENTS_DISABLE_TRACING: "1"
+          DEMO_UI_PORT: "3104"
+        working-directory: python-backend
+        run: |
+          : "${OPENAI_API_KEY:?Configure OPENAI_API_KEY in the live-browser environment}"
+          .venv/bin/uvicorn main:app --host 127.0.0.1 --port 8104 --no-access-log >/dev/null 2>&1 &
+          backend=$!
+          trap 'kill "$backend" 2>/dev/null || true' EXIT
+          unset OPENAI_API_KEY
+          curl -fs --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:8104/health
+          kill -0 "$backend"
+          npm run --prefix ../e2e test:live

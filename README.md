@@ -87,8 +87,8 @@ This app is designed for demonstration purposes. Feel free to update the agent p
 2. **Seat Booking:**
 
    - The Seat & Special Services Agent will ask to confirm your confirmation number and ask if you know which seat you want to change to or if you would like to see an interactive seat map.
-   - You can either ask for a seat map or ask for a specific seat directly, for example seat 23A.
-   - Seat & Special Services Agent: "Your seat has been successfully changed to 23A. If you need further assistance, feel free to ask!"
+   - User: "My confirmation is LL0EZ6. Please move me to 15A."
+   - Seat & Special Services Agent: "I changed your seat from 23A to 15A on FLT-123."
 
 3. **Flight Status Inquiry:**
 
@@ -109,11 +109,11 @@ This flow demonstrates how the system intelligently routes your requests to the 
 
    - User: "I want to cancel my flight"
    - The Triage Agent will route you to the Booking & Cancellation Agent.
-   - Booking & Cancellation Agent: "I can help you cancel your flight. I have your confirmation number as LL0EZ6 and your flight number as FLT-123. Can you please confirm that these details are correct before I proceed with the cancellation?"
+   - Booking & Cancellation Agent: "Please confirm the confirmation number and flight number you want to cancel."
 
 2. **Confirm cancellation:**
 
-   - User: "That's correct."
+   - User: "Please cancel FLT-123 on confirmation LL0EZ6."
    - Booking & Cancellation Agent: "Your flight FLT-123 with confirmation number LL0EZ6 has been successfully cancelled. If you need assistance with refunds or any other requests, please let me know!"
 
 3. **Trigger the Relevance Guardrail:**

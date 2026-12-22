@@ -1,10 +1,12 @@
 from __future__ import annotations as _annotations
 
+import json
 import random
 import string
 from copy import deepcopy
 
-from agents import RunContextWrapper, function_tool
+from agents import FunctionTool, RunContextWrapper, function_tool
+from agents.tool_context import ToolContext
 from chatkit.types import ProgressUpdateEvent
 
 from .context import AirlineAgentChatContext
@@ -12,6 +14,7 @@ from .demo_data import (
     active_itinerary,
     apply_itinerary_defaults,
     get_itinerary_for_flight,
+    select_booking,
 )
 
 
@@ -83,32 +86,44 @@ def _seat_code(seat: str) -> str:
     return seat.strip().upper().removesuffix(" (FRONT ROW)").rstrip()
 
 
+def _select_tool_booking(
+    context: ToolContext[AirlineAgentChatContext],
+    tool: FunctionTool,
+    confirmation_number: str,
+    flight_number: str | None,
+) -> str | None:
+    # Non-strict callers can send conflicting identifiers that the SDK silently drops.
+    pairs = json.loads(context.tool_arguments, object_pairs_hook=list)
+    keys = {key for key, _ in pairs}
+    if len(keys) != len(pairs) or keys.difference(tool.params_json_schema["properties"]):
+        return "Unexpected or duplicate booking details. No change was made."
+    return select_booking(context.context.state, confirmation_number, flight_number)
+
+
 @function_tool
 async def update_seat(
-    context: RunContextWrapper[AirlineAgentChatContext], confirmation_number: str, new_seat: str
+    context: ToolContext[AirlineAgentChatContext],
+    confirmation_number: str,
+    new_seat: str,
+    flight_number: str | None = None,
 ) -> str:
-    """Assign a seat and report whether the customer's seat changed."""
+    """Assign a seat on the named booking. Pass the customer's flight if specified."""
     state = context.context.state
-    confirmation = confirmation_number.strip().upper()
     seat = _seat_code(new_seat)
-    if not confirmation or not seat:
+    if not confirmation_number.strip() or not seat:
         return "A confirmation number and seat are required. No change was made."
-
-    # Defaults can fill in both fields, so only compare a seat already on this booking.
-    previous = None
-    if (state.confirmation_number or "").strip().upper() == confirmation:
-        previous = state.seat_number
-    apply_itinerary_defaults(state)
-    assert state.flight_number is not None, "Flight number is required"
-
+    error = _select_tool_booking(context, update_seat, confirmation_number, flight_number)
+    if error:
+        return error
+    previous = state.seat_number
+    trip = f"on flight {state.flight_number} for confirmation {state.confirmation_number}"
     if previous and _seat_code(previous) == seat:
-        return f"Seat {seat} was already assigned on confirmation {confirmation}. No change was made."
+        return f"Seat {seat} was already assigned {trip}. No change was made."
 
-    state.confirmation_number = confirmation
     state.seat_number = seat
     if previous:
-        return f"Changed seat from {previous} to {seat} on confirmation {confirmation}."
-    return f"Assigned seat {seat} on confirmation {confirmation}."
+        return f"Changed seat from {previous} to {seat} {trip}."
+    return f"Assigned seat {seat} {trip}."
 
 
 @function_tool(
@@ -122,11 +137,9 @@ async def flight_status_tool(
         ProgressUpdateEvent(text=f"Checking status for {flight_number}...")
     )
     ctx_state = context.context.state
-    ctx_state.flight_number = flight_number
     match = get_itinerary_for_flight(flight_number)
     if match:
         scenario_key, itinerary = match
-        apply_itinerary_defaults(ctx_state, scenario_key=scenario_key)
         segments = itinerary.get("segments", [])
         rebook_options = itinerary.get("rebook_options", [])
         segment = next(
@@ -138,6 +151,9 @@ async def flight_status_tool(
             None,
         )
         if segment:
+            # A status inquiry must not replace an existing booking or book an alternate.
+            if not ctx_state.confirmation_number:
+                select_booking(ctx_state, itinerary["confirmation_number"], flight_number)
             route = f"{segment.get('origin', 'Unknown')} to {segment.get('destination', 'Unknown')}"
             details = [
                 f"Flight {flight_number} ({route})",
@@ -274,8 +290,6 @@ async def book_new_flight(
             f"Booked flight {flight_number or 'TBD'} with confirmation {confirmation}. "
             f"Seat assignment: {seat}."
         )
-    ctx_state.flight_number = selection.get("flight_number")
-    ctx_state.seat_number = selection.get("seat") or ctx_state.seat_number or "auto-assign"
     segments = ctx_state.itinerary or deepcopy(itinerary["segments"])
     updated_itinerary = [
         seg
@@ -295,9 +309,11 @@ async def book_new_flight(
             "arrival": selection.get("arrival", ""),
             "status": "Confirmed replacement flight",
             "gate": "TBD",
+            "seat": selection.get("seat") or "auto-assign",
         }
     )
     ctx_state.itinerary = updated_itinerary
+    ctx_state.select_flight(selection["flight_number"])
     confirmation = ctx_state.confirmation_number or "".join(
         random.choices(string.ascii_uppercase + string.digits, k=6)
     )
@@ -319,22 +335,24 @@ async def book_new_flight(
     description_override="Assign front row or special service seating for medical needs.",
 )
 async def assign_special_service_seat(
-    context: RunContextWrapper[AirlineAgentChatContext],
+    context: ToolContext[AirlineAgentChatContext],
+    confirmation_number: str,
     seat_request: str = "front row for medical needs",
+    flight_number: str | None = None,
 ) -> str:
     """Assign a special service seat and record the request."""
     ctx_state = context.context.state
-    apply_itinerary_defaults(ctx_state)
+    error = _select_tool_booking(
+        context, assign_special_service_seat, confirmation_number, flight_number
+    )
+    if error:
+        return error
     preferred_seat = "1A" if "front" in seat_request.lower() else "2A"
     ctx_state.seat_number = preferred_seat
     ctx_state.special_service_note = seat_request
-    confirmation = ctx_state.confirmation_number or "".join(
-        random.choices(string.ascii_uppercase + string.digits, k=6)
-    )
-    ctx_state.confirmation_number = confirmation
     return (
-        f"Secured {seat_request} seat {preferred_seat} on flight {ctx_state.flight_number or 'upcoming segment'}. "
-        f"Confirmation {confirmation} noted with special service flag."
+        f"Secured {seat_request} seat {preferred_seat} on flight {ctx_state.flight_number}. "
+        f"Confirmation {ctx_state.confirmation_number} noted with special service flag."
     )
 
 
@@ -380,14 +398,15 @@ async def display_seat_map(context: RunContextWrapper[AirlineAgentChatContext]) 
     return "DISPLAY_SEAT_MAP"
 
 
-@function_tool(name_override="cancel_flight", description_override="Cancel a flight.")
-async def cancel_flight(context: RunContextWrapper[AirlineAgentChatContext]) -> str:
-    """Cancel the flight in the context."""
-    apply_itinerary_defaults(context.context.state)
-    fn = context.context.state.flight_number
-    assert fn is not None, "Flight number is required"
-    confirmation = context.context.state.confirmation_number or "".join(
-        random.choices(string.ascii_uppercase + string.digits, k=6)
-    )
-    context.context.state.confirmation_number = confirmation
-    return f"Flight {fn} successfully cancelled for confirmation {confirmation}"
+@function_tool
+async def cancel_flight(
+    context: ToolContext[AirlineAgentChatContext],
+    confirmation_number: str,
+    flight_number: str,
+) -> str:
+    """Cancel the flight and confirmation explicitly confirmed by the customer."""
+    state = context.context.state
+    error = _select_tool_booking(context, cancel_flight, confirmation_number, flight_number)
+    if error:
+        return error
+    return f"Flight {state.flight_number} successfully cancelled for confirmation {state.confirmation_number}"

@@ -7,8 +7,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from uuid import uuid4
 
 from agents import (
@@ -23,6 +22,7 @@ from agents import (
     ToolCallOutputItem,
 )
 from agents.exceptions import AgentsException, MaxTurnsExceeded
+from anyio import CancelScope
 from chatkit.agents import stream_agent_response
 from chatkit.server import ChatKitServer
 from chatkit.types import (
@@ -166,27 +166,17 @@ async def _agent_events(
     events: asyncio.Queue[ThreadStreamEvent | None] = asyncio.Queue(maxsize=1)
     stopping = False
 
-    # ChatKit 1.6 merges two async iterators, but if the SDK raises out of
-    # stream_events it leaves the context reader running. Finish both readers
-    # normally, then propagate the original error to respond for UI cleanup.
-    failure: Exception | None = None
-
-    async def stream_events():
-        nonlocal failure
-        try:
-            async for item in result.stream_events():
-                yield item
-        except Exception as exc:  # noqa: BLE001 - re-raised after the converter drains
-            failure = exc
-
     async def forward() -> None:
-        source = cast(RunResultStreaming, SimpleNamespace(stream_events=stream_events))
         try:
-            async for event in stream_agent_response(context, source):
+            # ChatKit must see guardrail exceptions to remove items it already sent.
+            async for event in stream_agent_response(context, result):
                 if not stopping:
                     await events.put(event)
         except BaseException:
             result.cancel()
+            # ChatKit 1.6 leaves its second reader waiting on the context queue
+            # when the SDK raises. Wake it after the converter has exited.
+            await context.stream(ProgressUpdateEvent(text=""))
             raise
         finally:
             if not stopping:
@@ -202,9 +192,10 @@ async def _agent_events(
             result.cancel()
             if not events.empty():
                 events.get_nowait()  # release a blocked producer
-        await asyncio.shield(task)
-    if failure is not None:
-        raise failure
+        # Uvicorn's disconnect path cancels every await in the response scope.
+        # Keep the session reserved until the converter has actually stopped.
+        with CancelScope(shield=True):
+            await asyncio.shield(task)
 
 
 class AirlineServer(ChatKitServer[dict[str, Any]]):

@@ -329,13 +329,13 @@ def test_thread_cap_includes_pending_chatkit_create(client, monkeypatch):
     asyncio.run(exercise())
 
 
-async def stream_request(session, thread_id, send, *, post=False):
+async def stream_request(session, thread_id, send, *, post=False, disconnect=None):
     # ASGI 2.4 signals disconnect with an OSError on send. Exercise the actual
     # response and dependency cleanup, including failures before the first byte.
     main._sessions["synthetic"] = session
     scope = {
         "type": "http",
-        "asgi": {"spec_version": "2.4"},
+        "asgi": {"spec_version": "2.4" if disconnect is None else "2.3"},
         "http_version": "1.1",
         "scheme": "http",
         "method": "POST" if post else "GET",
@@ -348,7 +348,16 @@ async def stream_request(session, thread_id, send, *, post=False):
         ],
     }
 
+    received = False
+
     async def receive():
+        nonlocal received
+        if received:
+            # Uvicorn implements ASGI 2.3. Starlette cancels the writer on disconnect.
+            assert disconnect is not None
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+        received = True
         payload = {
             "type": "threads.add_user_message",
             "params": {"thread_id": thread_id, "input": MESSAGE},
@@ -379,7 +388,9 @@ def test_interrupted_state_stream_releases_reservation(monkeypatch, part):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("stop", ["timeout", "disconnect", "broken_write", "stalled_write"])
+@pytest.mark.parametrize(
+    "stop", ["timeout", "disconnect", "broken_write", "stalled_write", "uvicorn"]
+)
 def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
     from agents import Runner
     from chatkit.types import ClientEffectEvent
@@ -390,6 +401,7 @@ def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
         started = asyncio.Event()
         release = asyncio.Event()
         stopped = asyncio.Event()
+        drained = asyncio.Event()
 
         class SyntheticRun:
             new_items = ()
@@ -409,6 +421,10 @@ def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
                 if stop in ("broken_write", "stalled_write"):
                     await self.context.stream(ClientEffectEvent(name="write_probe", data={}))
                 await stopped.wait()
+                if stop == "uvicorn":
+                    # Model asynchronous SDK teardown before the next request can start.
+                    await asyncio.sleep(0.01)
+                drained.set()
                 if False:
                     yield
 
@@ -428,7 +444,10 @@ def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
 
         if stop in ("timeout", "stalled_write"):
             monkeypatch.setattr(main, "RUN_SECONDS", 0.05)
-        task = asyncio.create_task(stream_request(session, thread.id, send, post=True))
+        disconnect = started if stop == "uvicorn" else None
+        task = asyncio.create_task(
+            stream_request(session, thread.id, send, post=True, disconnect=disconnect)
+        )
         await asyncio.wait_for(started.wait(), 1)
         if stop == "disconnect":
             task.cancel()
@@ -442,8 +461,79 @@ def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
         release.set()
         await asyncio.sleep(0)
         assert stopped.is_set()
+        assert drained.is_set()
         assert not session.running
         assert (await session.server.snapshot(thread.id, {}))["context"]["seat_number"] is None
+        assert not (asyncio.all_tasks() - {asyncio.current_task()})
+
+    monkeypatch.setattr(main, "_sessions", {})
+    monkeypatch.setattr(main, "_run_times", deque())
+    asyncio.run(exercise())
+
+
+def test_guardrail_removes_already_streamed_items(monkeypatch):
+    from datetime import datetime
+
+    from agents import (
+        GuardrailFunctionOutput,
+        InputGuardrailResult,
+        InputGuardrailTripwireTriggered,
+        Runner,
+    )
+    from chatkit.types import AssistantMessageContent, AssistantMessageItem, ThreadItemDoneEvent
+
+    async def exercise():
+        session = main.Session(time.monotonic() + 60)
+        thread = await session.server.ensure_thread(None, {})
+        delivered = asyncio.Event()
+        events = []
+
+        class LateTripwire:
+            new_items = ()
+
+            def __init__(self, agent, inputs, context):
+                self.current_agent = agent
+                self.context = context
+                self.input_guardrail_results = []
+
+            async def stream_events(self):
+                item = AssistantMessageItem(
+                    id="partial",
+                    thread_id=thread.id,
+                    created_at=datetime.now(),
+                    content=[AssistantMessageContent(text="Synthetic partial response")],
+                )
+                await self.context.stream(ThreadItemDoneEvent(item=item))
+                await delivered.wait()
+                failed = InputGuardrailResult(
+                    guardrail=self.current_agent.input_guardrails[0],
+                    output=GuardrailFunctionOutput(output_info=None, tripwire_triggered=True),
+                )
+                self.input_guardrail_results.append(failed)
+                raise InputGuardrailTripwireTriggered(failed)
+                if False:
+                    yield
+
+            def cancel(self):
+                pass
+
+        async def send(message):
+            if body := message.get("body"):
+                event = json.loads(body.removeprefix(b"data: "))
+                events.append(event)
+                if event.get("item", {}).get("id") == "partial":
+                    delivered.set()
+
+        monkeypatch.setattr(Runner, "run_streamed", LateTripwire)
+        await stream_request(session, thread.id, send, post=True)
+        assert any(e["type"] == "thread.item.removed" and e["item_id"] == "partial" for e in events)
+        items = await session.server.store.load_thread_items(thread.id, None, 10, "asc", {})
+        assert all(item.id != "partial" for item in items.data)
+        refusal = items.data[-1]
+        assert isinstance(refusal, AssistantMessageItem)
+        assert "airline travel" in refusal.content[0].text
+        snapshot = await session.server.snapshot(thread.id, {})
+        assert [check["passed"] for check in snapshot["guardrails"]] == [False]
         assert not (asyncio.all_tasks() - {asyncio.current_task()})
 
     monkeypatch.setattr(main, "_sessions", {})

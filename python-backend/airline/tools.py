@@ -87,14 +87,15 @@ async def update_seat(
 
 
 @function_tool(
-    name_override="flight_status_tool",
-    description_override="Lookup status for a flight."
+    name_override="flight_status_tool", description_override="Lookup status for a flight."
 )
 async def flight_status_tool(
     context: RunContextWrapper[AirlineAgentChatContext], flight_number: str
 ) -> str:
     """Lookup the status for a flight using mock itineraries."""
-    await context.context.stream(ProgressUpdateEvent(text=f"Checking status for {flight_number}..."))
+    await context.context.stream(
+        ProgressUpdateEvent(text=f"Checking status for {flight_number}...")
+    )
     ctx_state = context.context.state
     ctx_state.flight_number = flight_number
     match = get_itinerary_for_flight(flight_number)
@@ -104,7 +105,11 @@ async def flight_status_tool(
         segments = itinerary.get("segments", [])
         rebook_options = itinerary.get("rebook_options", [])
         segment = next(
-            (seg for seg in segments if seg.get("flight_number", "").lower() == flight_number.lower()),
+            (
+                seg
+                for seg in segments
+                if seg.get("flight_number", "").lower() == flight_number.lower()
+            ),
             None,
         )
         if segment:
@@ -118,7 +123,9 @@ async def flight_status_tool(
             if segment.get("departure") and segment.get("arrival"):
                 details.append(f"Scheduled {segment['departure']} -> {segment['arrival']}")
             if scenario_key == "disrupted" and segment.get("flight_number") == "PA441":
-                details.append("This delay will cause a missed connection to NY802. Reaccommodation is recommended.")
+                details.append(
+                    "This delay will cause a missed connection to NY802. Reaccommodation is recommended."
+                )
             await context.context.stream(
                 ProgressUpdateEvent(text=f"Found status for flight {flight_number}")
             )
@@ -141,13 +148,14 @@ async def flight_status_tool(
                 f"Replacement flight {flight_number} ({route}) is available. "
                 f"Departure {replacement.get('departure')} arriving {replacement.get('arrival')}. Seat {seat} held."
             )
-    await context.context.stream(ProgressUpdateEvent(text=f"No disruptions found for {flight_number}"))
+    await context.context.stream(
+        ProgressUpdateEvent(text=f"No disruptions found for {flight_number}")
+    )
     return f"Flight {flight_number} is on time and scheduled to depart at gate A10."
 
 
 @function_tool(
-    name_override="baggage_tool",
-    description_override="Lookup baggage allowance and fees."
+    name_override="baggage_tool", description_override="Lookup baggage allowance and fees."
 )
 async def baggage_tool(query: str) -> str:
     """Lookup baggage allowance and fees."""
@@ -163,7 +171,7 @@ async def baggage_tool(query: str) -> str:
 
 @function_tool(
     name_override="get_matching_flights",
-    description_override="Find replacement flights when a segment is delayed or cancelled."
+    description_override="Find replacement flights when a segment is delayed or cancelled.",
 )
 async def get_matching_flights(
     context: RunContextWrapper[AirlineAgentChatContext],
@@ -177,7 +185,9 @@ async def get_matching_flights(
     apply_itinerary_defaults(ctx_state, scenario_key=scenario_key)
     options = itinerary.get("rebook_options", [])
     if not options:
-        await context.context.stream(ProgressUpdateEvent(text="No alternates needed — trip on time"))
+        await context.context.stream(
+            ProgressUpdateEvent(text="No alternates needed — trip on time")
+        )
         return "All flights are operating on time. No alternate flights are needed."
     filtered = [
         opt
@@ -196,14 +206,16 @@ async def get_matching_flights(
             f"dep {opt.get('departure')} arr {opt.get('arrival')} | seat {opt.get('seat', 'auto-assign')} | {opt.get('note', '')}"
         )
     if scenario_key == "disrupted":
-        lines.append("These options arrive in Austin the next day. Overnight hotel and meals are covered.")
+        lines.append(
+            "These options arrive in Austin the next day. Overnight hotel and meals are covered."
+        )
     ctx_state.itinerary = ctx_state.itinerary or deepcopy(itinerary.get("segments", []))
     return "Matching flights:\n" + "\n".join(lines)
 
 
 @function_tool(
     name_override="book_new_flight",
-    description_override="Book a new or replacement flight and auto-assign a seat."
+    description_override="Book a new or replacement flight and auto-assign a seat.",
 )
 async def book_new_flight(
     context: RunContextWrapper[AirlineAgentChatContext], flight_number: str | None = None
@@ -217,7 +229,11 @@ async def book_new_flight(
     selection = None
     if flight_number:
         selection = next(
-            (opt for opt in options if opt.get("flight_number", "").lower() == flight_number.lower()),
+            (
+                opt
+                for opt in options
+                if opt.get("flight_number", "").lower() == flight_number.lower()
+            ),
             None,
         )
     if selection is None and options:
@@ -235,10 +251,10 @@ async def book_new_flight(
         )
     ctx_state.flight_number = selection.get("flight_number")
     ctx_state.seat_number = selection.get("seat") or ctx_state.seat_number or "auto-assign"
-    ctx_state.itinerary = ctx_state.itinerary or deepcopy(itinerary.get("segments", []))
+    segments = ctx_state.itinerary or deepcopy(itinerary["segments"])
     updated_itinerary = [
         seg
-        for seg in ctx_state.itinerary
+        for seg in segments
         if not (
             scenario_key == "disrupted"
             and seg.get("origin", "").startswith("New York")
@@ -275,10 +291,11 @@ async def book_new_flight(
 
 @function_tool(
     name_override="assign_special_service_seat",
-    description_override="Assign front row or special service seating for medical needs."
+    description_override="Assign front row or special service seating for medical needs.",
 )
 async def assign_special_service_seat(
-    context: RunContextWrapper[AirlineAgentChatContext], seat_request: str = "front row for medical needs"
+    context: RunContextWrapper[AirlineAgentChatContext],
+    seat_request: str = "front row for medical needs",
 ) -> str:
     """Assign a special service seat and record the request."""
     ctx_state = context.context.state
@@ -298,10 +315,11 @@ async def assign_special_service_seat(
 
 @function_tool(
     name_override="issue_compensation",
-    description_override="Create a compensation case and issue hotel/meal vouchers."
+    description_override="Create a compensation case and issue hotel/meal vouchers.",
 )
 async def issue_compensation(
-    context: RunContextWrapper[AirlineAgentChatContext], reason: str = "Delay causing missed connection"
+    context: RunContextWrapper[AirlineAgentChatContext],
+    reason: str = "Delay causing missed connection",
 ) -> str:
     """Open a compensation case and attach vouchers."""
     await context.context.stream(ProgressUpdateEvent(text="Opening compensation case..."))
@@ -315,7 +333,11 @@ async def issue_compensation(
         ctx_state.vouchers = voucher_values
     else:
         ctx_state.vouchers = ctx_state.vouchers or []
-    vouchers_text = "; ".join(ctx_state.vouchers) if ctx_state.vouchers else "Documented compensation with no vouchers required."
+    vouchers_text = (
+        "; ".join(ctx_state.vouchers)
+        if ctx_state.vouchers
+        else "Documented compensation with no vouchers required."
+    )
     await context.context.stream(ProgressUpdateEvent(text=f"Issued vouchers for case {case_id}"))
     return (
         f"Opened compensation case {case_id} for: {reason}. "
@@ -325,23 +347,16 @@ async def issue_compensation(
 
 @function_tool(
     name_override="display_seat_map",
-    description_override="Display an interactive seat map to the customer so they can choose a new seat."
+    description_override="Display an interactive seat map to the customer so they can choose a new seat.",
 )
-async def display_seat_map(
-    context: RunContextWrapper[AirlineAgentChatContext]
-) -> str:
+async def display_seat_map(context: RunContextWrapper[AirlineAgentChatContext]) -> str:
     """Trigger the UI to show an interactive seat map to the customer."""
     # The returned string will be interpreted by the UI to open the seat selector.
     return "DISPLAY_SEAT_MAP"
 
 
-@function_tool(
-    name_override="cancel_flight",
-    description_override="Cancel a flight."
-)
-async def cancel_flight(
-    context: RunContextWrapper[AirlineAgentChatContext]
-) -> str:
+@function_tool(name_override="cancel_flight", description_override="Cancel a flight.")
+async def cancel_flight(context: RunContextWrapper[AirlineAgentChatContext]) -> str:
     """Cancel the flight in the context."""
     apply_itinerary_defaults(context.context.state)
     fn = context.context.state.flight_number

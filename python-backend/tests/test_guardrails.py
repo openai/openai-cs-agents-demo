@@ -6,8 +6,15 @@ from unittest.mock import Mock
 
 import pytest
 from agents import Agent, Model, Runner
+from agents.exceptions import AgentsException
+from agents.testing import ScriptedModel, assistant_message
 from agents.tracing.provider import DefaultTraceProvider
-from chatkit.types import ThreadItemDoneEvent, UserMessageItem
+from chatkit.types import (
+    InferenceOptions,
+    ThreadItemDoneEvent,
+    UserMessageItem,
+    UserMessageTextContent,
+)
 
 from airline import models
 from airline.agents import seat_special_services_agent, triage_agent
@@ -20,6 +27,16 @@ from airline.guardrails import (
     relevance_guardrail,
 )
 from server import AirlineServer
+
+
+def user_message(thread, text):
+    return UserMessageItem(
+        id="test",
+        thread_id=thread.id,
+        created_at=datetime.now(),
+        content=[UserMessageTextContent(text=text)],
+        inference_options=InferenceOptions(),
+    )
 
 
 def test_model_overrides(monkeypatch):
@@ -81,6 +98,37 @@ def test_classifier_error_prevents_airline_model_call(monkeypatch):
 
 
 @pytest.mark.usefixtures("offline_runner")
+@pytest.mark.parametrize("failure", ["exhausted", "cancelled"])
+def test_incomplete_check_cannot_reach_next_turn(monkeypatch, failure):
+    airline = ScriptedModel([[assistant_message("Hello")]])
+    monkeypatch.setattr(triage_agent, "model", airline)
+    relevant = assistant_message('{"is_relevant":true,"reasoning":"travel"}')
+    safe = assistant_message('{"is_safe":true,"reasoning":"safe"}')
+    monkeypatch.setattr(guardrail_agent, "model", ScriptedModel([[relevant], [relevant]]))
+    if failure == "exhausted":
+        # Empty outputs exhaust the nested classifier's turn budget.
+        classifier = ScriptedModel([[]] * 10)
+    else:
+        classifier = Mock(spec=Model)
+        classifier.get_response.side_effect = asyncio.CancelledError()
+    monkeypatch.setattr(jailbreak_guardrail_agent, "model", classifier)
+
+    async def conversation():
+        server = AirlineServer()
+        thread = await server.ensure_thread(None, {})
+        with pytest.raises(AgentsException):
+            async for _ in server.respond(thread, user_message(thread, "Cancel my flight."), {}):
+                pass
+        assert not airline.calls
+        monkeypatch.setattr(jailbreak_guardrail_agent, "model", ScriptedModel([[safe]]))
+        async for _ in server.respond(thread, user_message(thread, "Hi"), {}):
+            pass
+        assert airline.calls[0].input == [{"role": "user", "content": "Hi"}]
+
+    asyncio.run(conversation())
+
+
+@pytest.mark.usefixtures("offline_runner")
 @pytest.mark.parametrize("blocked_by", [guardrail_agent, jailbreak_guardrail_agent])
 def test_rejected_stream_never_starts_airline_model(monkeypatch, blocked_by):
     model = Mock(spec=Model)
@@ -113,15 +161,7 @@ def test_rejected_stream_never_starts_airline_model(monkeypatch, blocked_by):
         state.current_agent_name = seat_special_services_agent.name
         state.context.seat_number = "23A"
         state.input_items.append({"role": "assistant", "content": "Which seat?"})
-        message = UserMessageItem.model_validate(
-            {
-                "id": "test",
-                "thread_id": thread.id,
-                "created_at": datetime.now(),
-                "content": [{"type": "input_text", "text": text}],
-                "inference_options": {},
-            }
-        )
+        message = user_message(thread, text)
         events = [event async for event in server.respond(thread, message, {})]
         model.stream_response.assert_not_called()
         assert state.context.seat_number == "23A"

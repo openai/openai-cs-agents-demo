@@ -324,6 +324,8 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
             input_items,
             context=chat_context,
         )
+        # Only the starting agent runs input checks. A handoff can change current_agent.
+        required_checks = result.current_agent.input_guardrails
         try:
             async for event in stream_agent_response(chat_context, result):
                 if (
@@ -398,6 +400,13 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
                 )
             )
             return
+        # A nested classifier can exhaust its turns or be cancelled without a tripwire.
+        # Never carry unchecked input into a later, approved turn.
+        passed_checks = [
+            r.guardrail for r in result.input_guardrail_results if not r.output.tripwire_triggered
+        ]
+        if any(check not in passed_checks for check in required_checks):
+            raise AgentsException("Input checks did not complete.")
         state.input_items = result.to_input_list()
         remaining_items = result.new_items[streamed_items_seen:]
         new_events, active_agent = self._record_events(

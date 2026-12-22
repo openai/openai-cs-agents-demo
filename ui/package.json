@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev:next": "npx next dev",
+    "dev:next": "node ./node_modules/next/dist/bin/next dev",
     "dev:server": "uv run --directory ../python-backend --locked uvicorn main:app --reload --host 0.0.0.0 --port 8000",
-    "dev": "concurrently \"npm run dev:next\" \"npm run dev:server\"",
+    "dev": "node dev.cjs",
     "build": "next build",
     "start": "next start",
     "lint": "next lint"

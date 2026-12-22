@@ -5,6 +5,7 @@ from agents.extensions.handoff_prompt import RECOMMENDED_PROMPT_PREFIX
 
 from .context import AirlineAgentChatContext
 from .guardrails import jailbreak_guardrail, relevance_guardrail
+from .models import AGENT_MODEL
 from .tools import (
     assign_special_service_seat,
     book_new_flight,
@@ -17,8 +18,6 @@ from .tools import (
     issue_compensation,
     update_seat,
 )
-
-MODEL = "gpt-5.2"
 
 
 def seat_services_instructions(
@@ -49,7 +48,7 @@ def seat_services_instructions(
 
 seat_special_services_agent = Agent[AirlineAgentChatContext](
     name="Seat and Special Services Agent",
-    model=MODEL,
+    model=AGENT_MODEL,
     handoff_description="Updates seats and handles medical or special service seating.",
     instructions=seat_services_instructions,
     tools=[update_seat, assign_special_service_seat, display_seat_map],
@@ -77,7 +76,7 @@ def flight_information_instructions(
 
 flight_information_agent = Agent[AirlineAgentChatContext](
     name="Flight Information Agent",
-    model=MODEL,
+    model=AGENT_MODEL,
     handoff_description="Provides flight status, connection impact, and alternate options.",
     instructions=flight_information_instructions,
     tools=[flight_status_tool, get_matching_flights],
@@ -108,7 +107,7 @@ def booking_cancellation_instructions(
 
 booking_cancellation_agent = Agent[AirlineAgentChatContext](
     name="Booking and Cancellation Agent",
-    model=MODEL,
+    model=AGENT_MODEL,
     handoff_description="Handles new bookings, rebookings after delays, and cancellations.",
     instructions=booking_cancellation_instructions,
     tools=[cancel_flight, get_matching_flights, book_new_flight],
@@ -135,7 +134,7 @@ def refunds_compensation_instructions(
 
 refunds_compensation_agent = Agent[AirlineAgentChatContext](
     name="Refunds and Compensation Agent",
-    model=MODEL,
+    model=AGENT_MODEL,
     handoff_description="Opens compensation cases and issues hotel/meal support after delays.",
     instructions=refunds_compensation_instructions,
     tools=[issue_compensation, faq_lookup_tool],
@@ -145,7 +144,7 @@ refunds_compensation_agent = Agent[AirlineAgentChatContext](
 
 faq_agent = Agent[AirlineAgentChatContext](
     name="FAQ Agent",
-    model=MODEL,
+    model=AGENT_MODEL,
     handoff_description="Answers common questions about policies, baggage, seats, and compensation.",
     instructions=f"""{RECOMMENDED_PROMPT_PREFIX}
     You are the FAQ Agent. Reassess the customer's latest request on every turn.
@@ -166,7 +165,7 @@ faq_agent = Agent[AirlineAgentChatContext](
 
 triage_agent = Agent[AirlineAgentChatContext](
     name="Triage Agent",
-    model=MODEL,
+    model=AGENT_MODEL,
     handoff_description="Delegates requests to the right specialist agent (flight info, booking, seats, FAQ, baggage, compensation).",
     instructions=(
         f"{RECOMMENDED_PROMPT_PREFIX} "

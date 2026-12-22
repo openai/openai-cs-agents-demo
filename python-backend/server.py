@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from agents import (
     HandoffOutputItem,
+    InputGuardrailResult,
     InputGuardrailTripwireTriggered,
     ItemHelpers,
     MessageOutputItem,
@@ -192,32 +193,22 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
 
     def _record_guardrails(
         self,
-        agent_name: str,
         input_text: str,
-        guardrail_results: list[Any],
+        guardrail_results: list[InputGuardrailResult],
     ) -> list[GuardrailCheck]:
-        checks: list[GuardrailCheck] = []
+        # A tripwire can cancel a pending sibling. Only report completed checks.
         timestamp = time.time() * 1000
-        agent = _get_agent_by_name(agent_name)
-        for guardrail in getattr(agent, "input_guardrails", []):
-            result = next((r for r in guardrail_results if r.guardrail == guardrail), None)
-            reasoning = ""
-            passed = True
-            if result:
-                info = getattr(result.output, "output_info", None)
-                reasoning = getattr(info, "reasoning", "") or reasoning
-                passed = not result.output.tripwire_triggered
-            checks.append(
-                GuardrailCheck(
-                    id=uuid4().hex,
-                    name=_get_guardrail_name(guardrail),
-                    input=input_text,
-                    reasoning=reasoning,
-                    passed=passed,
-                    timestamp=timestamp,
-                )
+        return [
+            GuardrailCheck(
+                id=uuid4().hex,
+                name=result.guardrail.get_name(),
+                input=input_text,
+                reasoning=getattr(result.output.output_info, "reasoning", ""),
+                passed=not result.output.tripwire_triggered,
+                timestamp=timestamp,
             )
-        return checks
+            for result in guardrail_results
+        ]
 
     @staticmethod
     def _truncate(val: Any, limit: int = 200) -> Any:
@@ -305,11 +296,14 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         input_user_message: UserMessageItem | None,
         context: dict[str, Any],
     ) -> AsyncIterator[ThreadStreamEvent]:
+        # There are no client tool results to resume in this demo. Never replay a past turn.
+        if input_user_message is None:
+            return
         state = self._state_for_thread(thread.id)
-        user_text = ""
-        if input_user_message is not None:
-            user_text = _user_message_to_text(input_user_message)
-            state.input_items.append({"content": user_text, "role": "user"})
+        user_text = _user_message_to_text(input_user_message)
+        # Only commit accepted turns to model history. ChatKit keeps the visible transcript.
+        input_items = state.input_items.copy()
+        input_items.append({"content": user_text, "role": "user"})
 
         previous_context = public_context(state.context)
         chat_context = AirlineAgentChatContext(
@@ -325,12 +319,12 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
             name="runner_bind_thread", data={"thread_id": thread.id, "ts": time.time()}
         )
 
+        result = Runner.run_streamed(
+            _get_agent_by_name(state.current_agent_name),
+            input_items,
+            context=chat_context,
+        )
         try:
-            result = Runner.run_streamed(
-                _get_agent_by_name(state.current_agent_name),
-                state.input_items,
-                context=chat_context,
-            )
             async for event in stream_agent_response(chat_context, result):
                 if (
                     isinstance(event, ProgressUpdateEvent)
@@ -387,26 +381,14 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
                     )
         except MaxTurnsExceeded:
             await self._broadcast_state(thread, context)
-        except InputGuardrailTripwireTriggered as exc:
-            failed_guardrail = exc.guardrail_result.guardrail
-            gr_output = exc.guardrail_result.output.output_info
-            reasoning = getattr(gr_output, "reasoning", "")
-            timestamp = time.time() * 1000
-            checks: list[GuardrailCheck] = []
-            for guardrail in _get_agent_by_name(state.current_agent_name).input_guardrails:
-                checks.append(
-                    GuardrailCheck(
-                        id=uuid4().hex,
-                        name=_get_guardrail_name(guardrail),
-                        input=user_text,
-                        reasoning=reasoning if guardrail == failed_guardrail else "",
-                        passed=guardrail != failed_guardrail,
-                        timestamp=timestamp,
-                    )
-                )
-            state.guardrails = checks
+        except InputGuardrailTripwireTriggered:
+            state.guardrails = self._record_guardrails(user_text, result.input_guardrail_results)
+            await self._broadcast_state(thread, context)
+            yield ClientEffectEvent(
+                name="runner_state_update",
+                data={"thread_id": thread.id, "ts": time.time()},
+            )
             refusal = "Sorry, I can only answer questions related to airline travel."
-            state.input_items.append({"role": "assistant", "content": refusal})
             yield ThreadItemDoneEvent(
                 item=AssistantMessageItem(
                     id=self.store.generate_item_id("message", thread, context),
@@ -426,11 +408,7 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
             state.current_agent_name = result.last_agent.name
         except AgentsException:
             state.current_agent_name = active_agent
-        state.guardrails = self._record_guardrails(
-            agent_name=state.current_agent_name,
-            input_text=user_text,
-            guardrail_results=result.input_guardrail_results,
-        )
+        state.guardrails = self._record_guardrails(user_text, result.input_guardrail_results)
 
         new_context = public_context(state.context)
         changes = {

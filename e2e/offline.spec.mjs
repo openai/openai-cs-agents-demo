@@ -27,12 +27,13 @@ async function startChat(page) {
   const widget = page.locator("openai-chatkit");
   await expect.poll(() => widget.evaluate((el) => el.options?.initialThread)).toBeTruthy();
   await widget.evaluate((element) => {
-    element.sendUserMessage = async ({ text }) => {
+    element.sendUserMessage = async ({ text, signal }) => {
       element.dispatchEvent(new CustomEvent("chatkit.response.start"));
       const { api, initialThread } = element.options;
       const request = api.fetch ?? window.fetch;
       const response = await request(api.url, {
         method: "POST",
+        signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           type: "threads.add_user_message",
@@ -120,40 +121,43 @@ test("startup and runner failures expose retry actions", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByRole("main").getByRole("alert")).toContainText("Couldn’t start");
   await expect(page.locator("openai-chatkit")).toHaveCount(0);
+  await page.route("**/chatkit/state/stream?*", (route) => route.fulfill({ status: 503 }), { times: 1 });
   await page.getByRole("button", { name: "Retry" }).click();
-  const widget = page.locator("openai-chatkit");
-  await expect.poll(() => widget.evaluate((el) => el.options?.initialThread)).toBeTruthy();
-  await page.route("**/chatkit/state?*", (route) => route.fulfill({ status: 503 }), { times: 1 });
-  await widget.evaluate((el) => el.dispatchEvent(new CustomEvent("chatkit.effect", {
-    detail: { name: "runner_state_update", data: { thread_id: el.options.initialThread } },
-  })));
   await expect(page.getByRole("main").getByRole("alert")).toContainText("Couldn’t refresh");
   await page.getByRole("button", { name: "Retry" }).click();
   await expect(page.getByRole("main").getByRole("alert")).toHaveCount(0);
 });
 
-test("a new chat clears failures and ignores a late bind from the old thread", async ({ page }) => {
+test("the panel rolls back a stopped turn even when cleanup follows response.end", async ({ page }) => {
+  const widget = await startChat(page);
+  await widget.evaluate((el) => {
+    el.controller = new AbortController();
+    el.turn = el.sendUserMessage({
+      text: "Pause after checking FLT-123.",
+      signal: el.controller.signal,
+    }).catch((error) => error.name);
+  });
+  await expect(page.getByText("flight_status_tool", { exact: true })).toBeVisible();
+  await widget.evaluate((el) => el.dispatchEvent(new CustomEvent("chatkit.response.end")));
+  await expect(page.getByText("Triage Agent -> Flight Information Agent")).toBeVisible();
+  const result = await widget.evaluate((el) => {
+    el.controller.abort();
+    return el.turn;
+  });
+  expect(result).toBe("AbortError");
+  await expect(page.getByText("No runner events yet")).toBeVisible();
+  await expect(page.getByText("Active", { exact: true }).locator("../..")).toContainText("Triage Agent");
+});
+
+test("a new chat clears failures and previous runner activity", async ({ page }) => {
   const widget = await startChat(page);
   await sendMessage(widget, "What is the status of FLT-123?");
   await expect(page.getByText("flight_status_tool", { exact: true })).toBeVisible();
   await widget.evaluate((el) => el.dispatchEvent(new CustomEvent("chatkit.error")));
   await expect(page.getByText("Chat was interrupted.", { exact: false })).toBeVisible();
-  const requests = await widget.evaluate((el) => {
-    const fetch = window.fetch;
-    let count = 0;
-    window.fetch = (...args) => {
-      count++;
-      return fetch(...args);
-    };
-    const thread_id = el.options.initialThread;
-    el.dispatchEvent(new CustomEvent("chatkit.thread.change", { detail: { threadId: null } }));
-    el.dispatchEvent(new CustomEvent("chatkit.effect", {
-      detail: { name: "runner_bind_thread", data: { thread_id } },
-    }));
-    window.fetch = fetch;
-    return count;
-  });
-  expect(requests).toBe(0);
+  await widget.evaluate((el) => el.dispatchEvent(new CustomEvent("chatkit.thread.change", {
+    detail: { threadId: null },
+  })));
   await expect(page.getByText("No runner events yet")).toBeVisible();
   await expect(page.getByText("Chat was interrupted.", { exact: false })).toHaveCount(0);
   await expect(page.getByText("Not checked")).toHaveCount(2);

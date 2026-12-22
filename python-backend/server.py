@@ -410,6 +410,7 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         state.responding = True
         committed = False
         try:
+            await self._broadcast_state(thread, context)
             yield ClientEffectEvent(name="runner_bind_thread", data={"thread_id": thread.id})
             result = Runner.run_streamed(agent, inputs, context=chat_context)
             # Only the starting agent runs input checks, even if we hand off.

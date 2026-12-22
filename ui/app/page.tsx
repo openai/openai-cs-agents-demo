@@ -1,56 +1,49 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { AgentPanel } from "@/components/agent-panel";
 import { ChatKitPanel } from "@/components/chatkit-panel";
-import { fetchBootstrapState, fetchThreadState, type ThreadState } from "@/lib/api";
+import { fetchBootstrapState, parseSnapshot, type ThreadState } from "@/lib/api";
 
 export default function Home() {
   const [initial, setInitial] = useState<ThreadState | null>(null);
   const [state, setState] = useState<ThreadState | null>(null);
   const [failed, setFailed] = useState(false);
-  const activeThread = useRef<string | null>(null);
-  const request = useRef<AbortController | null>(null);
+  const [threadId, setThreadId] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
     let mounted = true;
     fetchBootstrapState().then((snapshot) => {
       if (!mounted) return;
-      activeThread.current = snapshot.thread_id;
+      setThreadId(snapshot.thread_id);
       setInitial(snapshot);
-      setState(snapshot);
     }).catch(() => {
       if (mounted) setFailed(true);
     });
     return () => {
       mounted = false;
-      request.current?.abort();
     };
   }, []);
 
-  async function refresh(id = activeThread.current) {
-    if (!id || id !== activeThread.current) return;
-    request.current?.abort();
-    const controller = new AbortController();
-    request.current = controller;
-    try {
-      const next = await fetchThreadState(id, controller.signal);
-      if (controller.signal.aborted) return;
-      setState(next);
-      setFailed(false);
-    } catch {
-      if (!controller.signal.aborted) setFailed(true);
-    }
-  }
-
-  function changeThread(id: string | null) {
-    if (id === activeThread.current) return;
-    request.current?.abort();
-    activeThread.current = id;
-    setState(null);
-    setFailed(false);
-    void refresh(id);
-  }
+  // Stop can end ChatKit's response before the server rolls back the turn.
+  // Keep listening for the final snapshot independently of the chat response.
+  useEffect(() => {
+    if (!threadId) return;
+    const source = new EventSource(`/chatkit/state/stream?thread_id=${encodeURIComponent(threadId)}`);
+    source.onmessage = ({ data }) => {
+      try {
+        const snapshot = parseSnapshot(JSON.parse(data));
+        if (snapshot.thread_id !== threadId) throw new Error("Conversation changed");
+        setState(snapshot);
+        setFailed(false);
+      } catch {
+        setFailed(true);
+      }
+    };
+    source.onerror = () => setFailed(true);
+    return () => source.close();
+  }, [threadId, retry]);
 
   if (!initial) {
     return (
@@ -65,21 +58,23 @@ export default function Home() {
     );
   }
 
+  const current = state?.thread_id === threadId ? state : initial;
   return (
     <main className="flex h-screen gap-2 bg-gray-100 p-2">
       <AgentPanel
         agents={initial.agents}
-        currentAgent={state?.current_agent ?? initial.current_agent}
-        events={state?.events ?? []}
-        guardrails={state?.guardrails ?? []}
-        context={state?.context ?? initial.context}
-        onRetry={failed ? () => void refresh() : undefined}
+        currentAgent={current.current_agent}
+        events={current.events}
+        guardrails={current.guardrails}
+        context={current.context}
+        onRetry={failed ? () => setRetry((n) => n + 1) : undefined}
       />
       <ChatKitPanel
         initialThreadId={initial.thread_id}
-        onThreadChange={changeThread}
-        onRunnerUpdate={refresh}
-        onResponseEnd={() => void refresh()}
+        onThreadChange={(id) => {
+          setFailed(false);
+          setThreadId(id);
+        }}
       />
     </main>
   );

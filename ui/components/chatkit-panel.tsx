@@ -9,8 +9,6 @@ import { SeatMap, isSeatMap, type SeatMapData } from "./seat-map";
 type ChatKitPanelProps = {
   initialThreadId: string;
   onThreadChange: (threadId: string | null) => void;
-  onResponseEnd: () => void;
-  onRunnerUpdate: (threadId: string) => void;
 };
 
 const CHATKIT_DOMAIN_KEY =
@@ -35,8 +33,6 @@ const startScreen = {
 export function ChatKitPanel({
   initialThreadId,
   onThreadChange,
-  onResponseEnd,
-  onRunnerUpdate,
 }: ChatKitPanelProps) {
   const [showWelcome, setShowWelcome] = useState(true);
   const [ready, setReady] = useState(false);
@@ -101,13 +97,11 @@ export function ChatKitPanel({
     onResponseEnd: () => {
       setSeatMap(pendingMap.current);
       pendingMap.current = null;
-      onResponseEnd();
     },
     onError: () => {
       pendingMap.current = null;
       setSeatMap(null);
       setError(true);
-      onResponseEnd();
     },
     onEffect: ({ name, data }) => {
       if (
@@ -116,12 +110,6 @@ export function ChatKitPanel({
         data.thread_id === activeThread.current
       ) {
         pendingMap.current = data;
-      }
-      if (
-        (name === "runner_bind_thread" || name === "runner_state_update") &&
-        typeof data?.thread_id === "string"
-      ) {
-        onRunnerUpdate(data.thread_id);
       }
     },
   });

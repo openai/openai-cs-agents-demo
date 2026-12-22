@@ -12,13 +12,7 @@ export interface ThreadState {
   guardrails: GuardrailCheck[];
 }
 
-async function fetchSnapshot(path: string, signal?: AbortSignal): Promise<ThreadState> {
-  const timeout = AbortSignal.timeout(15000);
-  const response = await sessionFetch(path, {
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  });
-  if (!response.ok) throw new Error("Could not load conversation state");
-  const data = await response.json();
+export function parseSnapshot(data: ThreadState): ThreadState {
   if (
     typeof data?.thread_id !== "string" ||
     !data.thread_id ||
@@ -44,20 +38,19 @@ async function fetchSnapshot(path: string, signal?: AbortSignal): Promise<Thread
   };
 }
 
-export async function fetchThreadState(threadId: string, signal: AbortSignal) {
-  const state = await fetchSnapshot(
-    `/chatkit/state?thread_id=${encodeURIComponent(threadId)}`,
-    signal
-  );
-  if (state.thread_id !== threadId) throw new Error("Conversation changed");
-  return state;
+async function bootstrap() {
+  const response = await sessionFetch("/chatkit/bootstrap", {
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) throw new Error("Could not load conversation state");
+  return parseSnapshot(await response.json());
 }
 
 // Strict Mode can mount twice while the first bootstrap is still creating a thread.
 let pendingBootstrap: Promise<ThreadState> | undefined;
 
 export function fetchBootstrapState() {
-  pendingBootstrap ??= fetchSnapshot("/chatkit/bootstrap").finally(() => {
+  pendingBootstrap ??= bootstrap().finally(() => {
     pendingBootstrap = undefined;
   });
   return pendingBootstrap;

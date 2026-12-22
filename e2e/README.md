@@ -20,8 +20,9 @@ time. Rebuild without the port override before starting the UI normally.
 The offline tests substitute the hosted ChatKit widget and script the model
 responses with the Agents SDK. They compare the streamed and completed flight
 reply, check handoffs, tools and guardrails, and select a seat on the original
-thread. They also exercise startup failures, retry and thread changes. To stress independent
-conversations, run `npm test --prefix e2e -- --repeat-each=6 --workers=3`.
+thread. They also exercise startup failures, retry, thread changes and rollback
+after Stop. To stress independent conversations within the demo rate limit,
+run `npm test --prefix e2e -- --repeat-each=5 --workers=3`.
 
 ## Live smoke
 

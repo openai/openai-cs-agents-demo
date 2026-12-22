@@ -1,5 +1,7 @@
 """Run the demo with deterministic SDK responses for each browser conversation."""
 
+import asyncio
+
 from agents import Handoff, set_tracing_disabled
 from agents.testing import (
     ModelCall,
@@ -27,9 +29,15 @@ def scripted(reply) -> ScriptedModel:
     # response from that conversation's input, independent of call order.
     model = ScriptedModel()
 
-    def respond(call: ModelCall):
+    async def respond(call: ModelCall):
         model.enqueue(step)
-        return [reply(call.input[-1])]
+        item = call.input[-1]
+        if item.get("call_id") == "status" and any(
+            part.get("content") == "Pause after checking FLT-123." for part in call.input
+        ):
+            # Keep the turn open after the tool until the browser disconnects.
+            await asyncio.Event().wait()
+        return [reply(item)]
 
     step = ModelStep.respond(respond)
     model.enqueue(step)

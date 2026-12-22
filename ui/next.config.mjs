@@ -1,5 +1,11 @@
-// Next embeds these rewrites at build time. Keep browser tests on their own ports.
-const backend = `http://127.0.0.1:${Number(process.env.DEMO_BACKEND_PORT ?? 8000)}`;
+// Next embeds these rewrites at build time. Browser tests use a dedicated port.
+const port = Number(process.env.DEMO_BACKEND_PORT ?? 8000);
+const backend = new URL(process.env.CHATKIT_BACKEND_URL || `http://127.0.0.1:${port}`);
+if (!["http:", "https:"].includes(backend.protocol) || backend.username || backend.password ||
+    backend.search || backend.hash) {
+  throw new Error("CHATKIT_BACKEND_URL must be an HTTP(S) base URL without credentials, query or fragment");
+}
+const base = backend.href.replace(/\/+$/, "");
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
@@ -7,22 +13,11 @@ const nextConfig = {
   // Keep next dev from creating or rewriting AGENTS.md in the checkout.
   agentRules: false,
   experimental: { agentUpgrade: false },
-  // Proxy /chat requests to the backend server
   async rewrites() {
-    return [
-      {
-        source: "/chat",
-        destination: `${backend}/chat`,
-      },
-      {
-        source: "/chatkit",
-        destination: `${backend}/chatkit`,
-      },
-      {
-        source: "/chatkit/:path*",
-        destination: `${backend}/chatkit/:path*`,
-      },
-    ];
+    return ["/chat", "/chatkit", "/chatkit/:path*"].map((source) => ({
+      source,
+      destination: base + source,
+    }));
   },
 };
 

@@ -3,7 +3,6 @@
 import asyncio
 import json
 import time
-from collections import deque
 
 import pytest
 from agents.tracing.provider import DefaultTraceProvider
@@ -13,6 +12,7 @@ from fastapi.testclient import TestClient
 import main
 from chat_requests import MAX_BODY_BYTES, MAX_MESSAGE_CHARS
 from server import AirlineServer
+from sqlite_store import Database, SQLiteStore
 
 URL = "http://127.0.0.1:8103"
 BOOTSTRAP = "/chatkit/bootstrap"
@@ -23,10 +23,37 @@ MESSAGE = {
 }
 
 
+@pytest.fixture(autouse=True)
+def isolated_sessions(monkeypatch):
+    monkeypatch.setattr(main, "database", Database())
+
+
+def rows(sql, *params):
+    return asyncio.run(main.database.query(sql, *params))
+
+
+def session_for(client):
+    owner = main.owner_id(client.cookies[main.SESSION_COOKIE])
+    return main.Session(time.monotonic() + 60, AirlineServer(SQLiteStore(main.database, owner)))
+
+
+async def synthetic_session():
+    owner = main.owner_id("synthetic")
+    await main.database.query("INSERT INTO sessions VALUES (?, ?)", owner, time.time() + 60)
+    return main.Session(time.monotonic() + 60, AirlineServer(SQLiteStore(main.database, owner)))
+
+
+def busy(session):
+    try:
+        with session.writer():
+            return False
+    except main.HTTPException as exc:
+        assert exc.status_code == 429
+        return True
+
+
 @pytest.fixture
-def client(monkeypatch):
-    monkeypatch.setattr(main, "_sessions", {})
-    monkeypatch.setattr(main, "_run_times", deque())
+def client():
     with TestClient(main.app, base_url=URL) as browser:
         yield browser
 
@@ -74,17 +101,16 @@ def test_forged_cookie_expiry_and_capacity(client, monkeypatch):
     client.cookies.set(main.SESSION_COOKIE, "forged", path="/chatkit", domain="127.0.0.1")
     assert chat(client, "threads.list").status_code == 401
     first = client.get(BOOTSTRAP).json()["thread_id"]
-    assert "forged" not in main._sessions
+    assert not rows("SELECT 1 FROM sessions WHERE owner = ?", main.owner_id("forged"))
     second = client.get(BOOTSTRAP).json()["thread_id"]
     assert first != second
     assert chat(client, "items.list", thread_id=first).status_code == 404
-    session = next(iter(main._sessions.values()))
-    assert first not in session.server._state
+    assert not rows("SELECT 1 FROM threads WHERE id = ?", first)
     with TestClient(main.app, base_url=URL) as other:
         assert other.get(BOOTSTRAP).status_code == 429
-    session.expires = time.monotonic() - 1
+    rows("UPDATE sessions SET expires = 0")
     assert chat(client, "threads.list").status_code == 401
-    assert not main._sessions
+    assert not rows("SELECT * FROM sessions")
     assert client.get(BOOTSTRAP).status_code == 200
     assert chat(client, "threads.get_by_id", thread_id=second).status_code == 404
 
@@ -100,7 +126,7 @@ def test_reject_host_origin_and_simple_cross_site_requests(client):
         assert client.get(BOOTSTRAP, headers=headers).status_code == 403
         assert client.post("/chatkit", headers=headers, content="{}").status_code == 403
     assert client.get(BOOTSTRAP, headers={"Host": "attacker.example"}).status_code == 400
-    assert not main._sessions
+    assert not rows("SELECT * FROM sessions")
     origin = {"Origin": f"http://localhost:{main.UI_PORT}", "Sec-Fetch-Site": "same-origin"}
     response = client.get(BOOTSTRAP, headers=origin)
     assert response.status_code == 200
@@ -143,12 +169,12 @@ def test_malformed_or_unsupported_input_never_reaches_runner(client):
         assert chat(client, "threads.create", input=MESSAGE | change).status_code == 400
     long = [{"type": "input_text", "text": "x" * (MAX_MESSAGE_CHARS // 2 + 1)}] * 2
     assert chat(client, "threads.create", input=MESSAGE | {"content": long}).status_code == 413
-    assert not main._run_times
+    assert not rows("SELECT * FROM runs")
 
 
 def test_chat_stream_limits_and_cleanup(client, monkeypatch):
     async def synthetic_reply(self, thread, input_user_message, context):
-        assert next(iter(main._sessions.values())).running
+        assert busy(session)
         if False:
             yield
 
@@ -156,16 +182,15 @@ def test_chat_stream_limits_and_cleanup(client, monkeypatch):
     monkeypatch.setattr(main, "MAX_RUNS_PER_MINUTE", 2)
     monkeypatch.setattr(main, "MAX_ITEMS", 1)
     thread_id = client.get(BOOTSTRAP).json()["thread_id"]
-    session = next(iter(main._sessions.values()))
+    session = session_for(client)
     params = {"thread_id": thread_id, "input": MESSAGE}
-    session.running = True
-    assert chat(client, "threads.add_user_message", **params).status_code == 429
-    assert chat(client, "threads.delete", thread_id=thread_id).status_code == 409
-    session.running = False
+    with session.writer():
+        assert chat(client, "threads.add_user_message", **params).status_code == 429
+        assert chat(client, "threads.delete", thread_id=thread_id).status_code == 409
     response = chat(client, "threads.add_user_message", **params)
     assert response.status_code == 200 and "Synthetic test" in response.text
     assert "no-transform" in response.headers["cache-control"]
-    assert not session.running
+    assert not busy(session)
     assert chat(client, "threads.add_user_message", **params).status_code == 429
     assert "thread.created" in chat(client, "threads.create", input=MESSAGE).text
     assert chat(client, "threads.create", input=MESSAGE).status_code == 429
@@ -188,27 +213,25 @@ def test_failed_turn_ends_with_a_safe_error_and_releases_the_session(client, mon
     assert events[-1]["type"] == "error"
     assert events[-1]["allow_retry"] is False
     assert "private failure" not in response.text
-    assert not next(iter(main._sessions.values())).running
+    assert not busy(session_for(client))
 
 
 def test_state_stream_expires_and_releases_bounded_listener(monkeypatch):
     async def exercise():
-        session = main.Session(time.monotonic() + 60)
+        session = await synthetic_session()
         server = session.server
         with pytest.raises(NotFoundError):
             await server.store.load_thread_items("missing", None, 20, "asc", {})
-        assert not server.store.thread_ids
+        assert not (await server.store.load_threads(10, None, "asc", {})).data
         thread = await server.ensure_thread(None, {})
         subscription = main.subscribe(thread.id, session)
-        queue = await anext(subscription)
+        assert await anext(subscription) is server
         with pytest.raises(main.HTTPException) as error:
             await anext(main.subscribe(thread.id, session))
         assert error.value.status_code == 429
-        await server._broadcast_state(thread, {})
-        await server._broadcast_state(thread, {})
-        assert queue.qsize() == 1
+        assert await server.store.has_listeners(thread.id)
         session.expires = time.monotonic()
-        response = await main.chatkit_state_stream(thread.id, session, queue)
+        response = await main.chatkit_state_stream(thread.id, session, server)
         assert "no-transform" in response.headers["cache-control"]
         sent = []
 
@@ -218,8 +241,7 @@ def test_state_stream_expires_and_releases_bounded_listener(monkeypatch):
         await response.stream_response(send)
         assert not any(event.get("body") for event in sent)
         await subscription.aclose()
-        assert session.listeners == 0
-        assert not server.has_listeners(thread.id)
+        assert not await server.store.has_listeners(thread.id)
 
     monkeypatch.setattr(main, "MAX_LISTENERS", 1)
     asyncio.run(exercise())
@@ -295,13 +317,13 @@ def test_bad_unicode_and_quotes_do_not_charge_or_evict(client, monkeypatch):
         ).status_code
         == 413
     )
-    assert not main._run_times
+    assert not rows("SELECT * FROM runs")
     assert chat(client, "threads.get_by_id", thread_id=thread_id).status_code == 200
 
 
 def test_stalled_and_interrupted_uploads_release_the_request(monkeypatch):
     async def exercise():
-        session = main.Session(time.monotonic() + 60)
+        session = await synthetic_session()
 
         async def disconnect():
             return {"type": "http.disconnect"}
@@ -316,7 +338,7 @@ def test_stalled_and_interrupted_uploads_release_the_request(monkeypatch):
             with pytest.raises(main.HTTPException) as error:
                 await asyncio.wait_for(anext(main.process_operation(request, session)), timeout=1)
             assert error.value.status_code == 408
-            assert not session.running
+            assert not busy(session)
 
     monkeypatch.setattr(main, "UPLOAD_SECONDS", 0)
     asyncio.run(exercise())
@@ -324,7 +346,7 @@ def test_stalled_and_interrupted_uploads_release_the_request(monkeypatch):
 
 def test_thread_cap_includes_pending_chatkit_create(client, monkeypatch):
     async def exercise():
-        session = next(iter(main._sessions.values()))
+        session = session_for(client)
 
         async def receive():
             payload = {"type": "threads.create", "params": {"input": MESSAGE}}
@@ -337,12 +359,13 @@ def test_thread_cap_includes_pending_chatkit_create(client, monkeypatch):
         await anext(pending)  # Thread allocation is deferred until the stream starts.
         try:
             with pytest.raises(main.HTTPException) as error:
-                await session.make_room()
+                session.writer()
             assert error.value.status_code == 429
         finally:
             await pending.aclose()
-        assert not session.running
-        await session.make_room()
+        assert not busy(session)
+        with session.writer():
+            await session.reserve(create=True, run=False)
 
     monkeypatch.setattr(main, "MAX_THREADS", 2)
     client.get(BOOTSTRAP)
@@ -352,7 +375,6 @@ def test_thread_cap_includes_pending_chatkit_create(client, monkeypatch):
 async def stream_request(session, thread_id, send, *, post=False, disconnect=None):
     # ASGI 2.4 signals disconnect with an OSError on send. Exercise the actual
     # response and dependency cleanup, including failures before the first byte.
-    main._sessions["synthetic"] = session
     scope = {
         "type": "http",
         "asgi": {"spec_version": "2.4" if disconnect is None else "2.3"},
@@ -390,7 +412,7 @@ async def stream_request(session, thread_id, send, *, post=False, disconnect=Non
 @pytest.mark.parametrize("part", ["start", "body"])
 def test_interrupted_state_stream_releases_reservation(monkeypatch, part):
     async def exercise():
-        session = main.Session(time.monotonic() + 60)
+        session = await synthetic_session()
         thread = await session.server.ensure_thread(None, {})
 
         async def fail(message):
@@ -401,10 +423,37 @@ def test_interrupted_state_stream_releases_reservation(monkeypatch, part):
 
         with pytest.raises(main.ClientDisconnect):
             await stream_request(session, thread.id, fail)
-        assert not session.server.has_listeners(thread.id)
-        assert not session.listeners
+        assert not await session.server.store.has_listeners(thread.id)
 
-    monkeypatch.setattr(main, "_sessions", {})
+    asyncio.run(exercise())
+
+
+def test_timed_out_turn_is_rolled_back_before_browser_refresh(monkeypatch):
+    async def stalled_reply(self, thread, input_user_message, context):
+        state = await self._state_for_thread(thread.id)
+        context["runner_checkpoint"] = (thread.id, state.serialize())
+        state.context.seat_number = "15A"
+        async for update in self._publish(thread.id, state, []):
+            yield update
+        await asyncio.Event().wait()
+
+    async def exercise():
+        session = await synthetic_session()
+        thread = await session.server.ensure_thread(None, {})
+        seats = []
+
+        async def send(message):
+            # ChatKit refreshes the runner panel as soon as the response ends.
+            if message["type"] == "http.response.body":
+                state = await session.server.snapshot(thread.id, {})
+                seats.append(state["context"]["seat_number"])
+
+        await stream_request(session, thread.id, send, post=True)
+        assert "15A" in seats
+        assert seats[-1] is None
+
+    monkeypatch.setattr(AirlineServer, "respond", stalled_reply)
+    monkeypatch.setattr(main, "RUN_SECONDS", 0.2)
     asyncio.run(exercise())
 
 
@@ -416,7 +465,7 @@ def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
     from chatkit.types import ClientEffectEvent
 
     async def exercise():
-        session = main.Session(time.monotonic() + 60)
+        session = await synthetic_session()
         thread = await session.server.ensure_thread(None, {})
         started = asyncio.Event()
         release = asyncio.Event()
@@ -427,7 +476,7 @@ def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
             new_items = ()
             is_complete = False
 
-            def __init__(self, agent, inputs, context):
+            def __init__(self, agent, inputs, context, **kwargs):
                 async def work():
                     await release.wait()
                     context.state.seat_number = "1B"
@@ -450,7 +499,7 @@ def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
                     yield
 
             def cancel(self):
-                assert session.running
+                assert busy(session)
                 self.worker.cancel()
                 self.is_complete = True
                 stopped.set()
@@ -482,14 +531,11 @@ def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
         release.set()
         await asyncio.sleep(0)
         assert stopped.is_set()
-        assert not session.server._state_for_thread(thread.id).responding
         assert drained.is_set()
-        assert not session.running
+        assert not busy(session)
         assert (await session.server.snapshot(thread.id, {}))["context"]["seat_number"] is None
         assert not (asyncio.all_tasks() - {asyncio.current_task()})
 
-    monkeypatch.setattr(main, "_sessions", {})
-    monkeypatch.setattr(main, "_run_times", deque())
     asyncio.run(exercise())
 
 
@@ -505,7 +551,7 @@ def test_guardrail_removes_already_streamed_items(monkeypatch):
     from chatkit.types import AssistantMessageContent, AssistantMessageItem, ThreadItemDoneEvent
 
     async def exercise():
-        session = main.Session(time.monotonic() + 60)
+        session = await synthetic_session()
         thread = await session.server.ensure_thread(None, {})
         delivered = asyncio.Event()
         events = []
@@ -513,7 +559,7 @@ def test_guardrail_removes_already_streamed_items(monkeypatch):
         class LateTripwire:
             new_items = ()
 
-            def __init__(self, agent, inputs, context):
+            def __init__(self, agent, inputs, context, **kwargs):
                 self.current_agent = agent
                 self.context = context
                 self.input_guardrail_results = []
@@ -558,6 +604,4 @@ def test_guardrail_removes_already_streamed_items(monkeypatch):
         assert [check["passed"] for check in snapshot["guardrails"]] == [False]
         assert not (asyncio.all_tasks() - {asyncio.current_task()})
 
-    monkeypatch.setattr(main, "_sessions", {})
-    monkeypatch.setattr(main, "_run_times", deque())
     asyncio.run(exercise())

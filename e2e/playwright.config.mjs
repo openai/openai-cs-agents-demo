@@ -28,7 +28,7 @@ export default defineConfig({
       command: "uv run --offline --locked --no-env-file uvicorn offline:app --host 127.0.0.1 --port 8104",
       cwd: "../python-backend",
       url: "http://127.0.0.1:8104/health",
-      env: { PYTHONPATH: "../e2e", DEMO_UI_PORT: "3104", OPENAI_API_KEY: "" },
+      env: { PYTHONPATH: "../e2e", DEMO_UI_PORT: "3104", OPENAI_API_KEY: "", CHATKIT_DB_PATH: ":memory:" },
     },
   ],
 });

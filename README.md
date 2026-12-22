@@ -16,7 +16,7 @@ It is composed of two parts:
 
 ## How to use
 
-The demo makes real OpenAI API calls and uses [fictional bookings](python-backend/airline/demo_data.py). Keep both servers private and use only sample data. Anyone who can reach the backend can read and change conversations.
+The demo makes real OpenAI API calls and uses [fictional bookings](python-backend/airline/demo_data.py). Keep both servers private and use only sample data. Anyone who can reach the backend can start a session and use your API budget.
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and, for the UI, [Node.js](https://nodejs.org/) 22.13 or a newer LTS release with npm. Start each example from the repository root.
 
@@ -42,7 +42,7 @@ Open [http://localhost:3000](http://localhost:3000). The browser needs access to
 
 The dev script also starts the backend on port 8000. On first run, uv installs Python 3.15 if needed and creates `python-backend/.venv` from `uv.lock`.
 
-Use the demo locally with synthetic data. Each browser profile gets a one-hour session stored in memory by a single backend process. Reload the page to start a new conversation after the session expires or the backend restarts. If you change the UI port, set `DEMO_UI_PORT` to that port on the backend too.
+By default, each browser profile gets a one-hour session stored in memory by a single backend process. Reload the page to start a new conversation after the session expires or the backend restarts. If you change the UI port, set `DEMO_UI_PORT` to that port on the backend too.
 
 ### Run the backend alone
 
@@ -54,6 +54,22 @@ uv run --locked uvicorn main:app --reload --port 8000
 Check [http://localhost:8000/health](http://localhost:8000/health) to verify that the backend is running.
 
 For direct API tests, call `GET /chatkit/bootstrap` first and send its session cookie with subsequent ChatKit requests. A thread ID alone does not grant access. The demo has no user accounts or production authentication.
+
+### Use a private HTTPS domain or multiple workers
+
+Serve the UI and its `/chatkit` proxy on the same origin behind access controls. Set the UI variables before running `npm run build` in `ui`. Start the backend separately and run `npm start` for the UI.
+
+| Setting | Where | Example |
+| --- | --- | --- |
+| `NEXT_PUBLIC_CHATKIT_DOMAIN_KEY` | UI | The public ChatKit domain key for the UI domain. The development key works only locally. |
+| `CHATKIT_BACKEND_URL` | UI | `http://backend:8000` if Next.js reaches Python at `backend`. Defaults to `http://127.0.0.1:8000`. |
+| `DEMO_BACKEND_HOST` | Backend | `backend` if using the example URL above. Omit for loopback. |
+| `DEMO_UI_ORIGIN` | Backend | `https://demo.example.org` without a trailing slash. Preserve the browser host through the proxy and disable response buffering for `/chatkit`. |
+| `CHATKIT_DB_PATH` | Backend | `/var/lib/demo/chatkit.sqlite3` to share sessions across workers on one host. Defaults to `:memory:`. |
+
+Use the same absolute path on local disk for all workers. Protect the directory and give workers write access to it. The SQLite file contains messages, runner events and booking data. Expired sessions are removed on the next request. A browser can run one chat request at a time. Wait for the current response to finish before retrying a 429.
+
+If chat fails to load, check that `/chatkit/bootstrap` on the UI origin sets a session cookie and returns a thread ID. Verify that the browser can load the hosted ChatKit script and that subsequent requests send the cookie.
 
 ### Backend development
 
@@ -74,7 +90,7 @@ Use `uv run ruff format` to format the code. Add runtime dependencies with `uv a
 
 The [model settings](python-backend/airline/models.py) default to `gpt-5.2` for agents and `gpt-6-luna` for input guardrails. To override them, set `OPENAI_AGENT_MODEL` or `OPENAI_GUARDRAIL_MODEL` before starting the backend. Both input checks must pass before an airline tool can run.
 
-You can also customize the [agent prompts](python-backend/airline/agents.py) and [tools](python-backend/airline/tools.py). See the [browser tests](https://github.com/openai/openai-cs-agents-demo/blob/main/e2e/README.md) for offline and live checks.
+You can also customize the [agent prompts](python-backend/airline/agents.py) and [tools](python-backend/airline/tools.py). Run `npm test` in `ui` for the UI checks. Clear `CHATKIT_BACKEND_URL` before building for the [browser tests](https://github.com/openai/openai-cs-agents-demo/blob/main/e2e/README.md) so they use the dedicated local test port.
 
 ## Agents included
 
@@ -83,6 +99,7 @@ You can also customize the [agent prompts](python-backend/airline/agents.py) and
 - Booking and Cancellation Agent: rebooks disrupted trips and simulates cancellations.
 - Seat and Special Services Agent: manages seats and medical/front-row requests.
 - FAQ Agent: answers policy questions (baggage, compensation, Wi-Fi, etc.).
+- Baggage Agent: explains allowances, fees and how to report missing or delayed bags.
 - Refunds and Compensation Agent: opens cases and issues hotel/meal support after disruptions.
 
 ## Demo flows

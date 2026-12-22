@@ -33,7 +33,7 @@ class HandoffEventTests(unittest.TestCase):
                     },
                 )
 
-                events, active = server._record_events([item], source.name, "test")
+                events, active = server._record_events([item], source.name)
 
                 self.assertEqual(active, target.name)
                 self.assertEqual(len(events), 1)

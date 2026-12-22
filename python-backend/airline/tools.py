@@ -25,12 +25,8 @@ from .seats import CABINS, EXIT_ROWS, OCCUPIED, SEATS, seat_code, seating_faq
 async def faq_lookup_tool(question: str) -> str:
     """Lookup answers to frequently asked questions."""
     q = question.lower()
-    if "bag" in q or "baggage" in q:
-        return (
-            "You are allowed to bring one bag on the plane. "
-            "It must be under 50 pounds and 22 inches x 14 inches x 9 inches. "
-            "If a bag is delayed or missing, file a baggage claim and we will track it for delivery."
-        )
+    if "bag" in q or "luggage" in q:
+        return _baggage_answer(q)
     if "compensation" in q or "delay" in q or "voucher" in q:
         return (
             "For lengthy delays we provide duty-of-care: hotel and meal vouchers plus ground transport where needed. "
@@ -193,19 +189,24 @@ async def flight_status_tool(
     return f"No status found for flight {flight_number}. Please check the flight number."
 
 
-@function_tool(
-    name_override="baggage_tool", description_override="Lookup baggage allowance and fees."
-)
-async def baggage_tool(query: str) -> str:
-    """Lookup baggage allowance and fees."""
-    q = query.lower()
-    if "fee" in q:
+def _baggage_answer(q: str) -> str:
+    if any(word in q for word in ("missing", "lost", "delayed", "didn't arrive")):
+        return (
+            "File a claim at the airport baggage desk and keep the reference number for tracking."
+        )
+    if any(word in q for word in ("fee", "overweight", "cost")):
         return "Overweight bag fee is $75."
-    if "allowance" in q:
-        return "One carry-on and one checked bag (up to 50 lbs) are included."
-    if "missing" in q or "lost" in q:
-        return "If a bag is missing, file a baggage claim at the airport or with the Baggage Agent so we can track and deliver it."
-    return "Please provide details about your baggage inquiry."
+    return (
+        "One carry-on (under 50 pounds, 22 x 14 x 9 inches) and one checked bag "
+        "(up to 50 lbs) are included. If a bag is delayed or missing, file a baggage "
+        "claim at the airport baggage desk and keep the reference number for tracking."
+    )
+
+
+@function_tool
+async def baggage_tool(query: str) -> str:
+    """Look up baggage allowances, fees and instructions for missing or delayed bags."""
+    return _baggage_answer(query.lower())
 
 
 @function_tool(

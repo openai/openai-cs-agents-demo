@@ -26,12 +26,12 @@ class FAQRoutingTests(IsolatedAsyncioTestCase):
         model = ScriptedModel([[step] for step in steps])
         run_streamed = Runner.run_streamed
 
-        def offline_run(agent, inputs, *, context):
+        def offline_run(agent, inputs, **kwargs):
             # Guardrails run their own models. Keep the real handoffs, tools and thread state.
             return run_streamed(
                 agent.clone(input_guardrails=[]),
                 inputs,
-                context=context,
+                **kwargs,
                 run_config=RunConfig(model=model, tracing_disabled=True),
             )
 

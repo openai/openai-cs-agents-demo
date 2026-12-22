@@ -8,6 +8,7 @@ from .guardrails import jailbreak_guardrail, relevance_guardrail
 from .models import AGENT_MODEL
 from .tools import (
     assign_special_service_seat,
+    baggage_tool,
     book_new_flight,
     cancel_flight,
     display_seat_map,
@@ -146,6 +147,21 @@ refunds_compensation_agent = Agent[AirlineAgentChatContext](
 )
 
 
+baggage_agent = Agent[AirlineAgentChatContext](
+    name="Baggage Agent",
+    model=AGENT_MODEL,
+    handoff_description="Helps with missing bags, baggage allowances and fees.",
+    instructions=(
+        f"{RECOMMENDED_PROMPT_PREFIX}\n"
+        "Use baggage_tool for baggage questions, including lost or delayed bags. "
+        "Explain the next steps. You cannot file a claim or promise delivery. "
+        "For other requests, hand off to the Triage Agent."
+    ),
+    tools=[baggage_tool],
+    input_guardrails=[relevance_guardrail, jailbreak_guardrail],
+)
+
+
 faq_agent = Agent[AirlineAgentChatContext](
     name="FAQ Agent",
     model=AGENT_MODEL,
@@ -175,9 +191,10 @@ triage_agent = Agent[AirlineAgentChatContext](
         f"{RECOMMENDED_PROMPT_PREFIX} "
         "You are a helpful triaging agent. Route the customer to the best agent: "
         "Flight Information for status/alternates, Booking and Cancellation for booking changes, Seat and Special Services for seating needs, "
-        "FAQ for policy questions, and Refunds and Compensation for disruption support."
+        "Baggage for missing bags, allowances and fees, FAQ for other policy questions, "
+        "and Refunds and Compensation for disruption support. "
         "Only use get_trip_details for disruptions involving Paris/New York/Austin when context is missing. Route seat and cancellation requests directly to the specialist. "
-        "If the request is clear, hand off immediately and let the specialist complete multi-step work without asking the user to confirm after each tool call."
+        "If the request is clear, hand off immediately and let the specialist complete multi-step work without asking the user to confirm after each tool call. "
         "Never emit more than one handoff per message: do your prep (at most one tool call) and then hand off once."
     ),
     tools=[get_trip_details],
@@ -193,15 +210,32 @@ triage_agent.handoffs = [
     seat_special_services_agent,
     faq_agent,
     refunds_compensation_agent,
+    baggage_agent,
 ]
-faq_agent.handoffs.append(triage_agent)
-seat_special_services_agent.handoffs.extend([refunds_compensation_agent, triage_agent])
-flight_information_agent.handoffs.extend([booking_cancellation_agent, faq_agent, triage_agent])
+baggage_agent.handoffs.append(triage_agent)
+faq_agent.handoffs.extend([baggage_agent, triage_agent])
+seat_special_services_agent.handoffs.extend(
+    [refunds_compensation_agent, baggage_agent, triage_agent]
+)
+flight_information_agent.handoffs.extend(
+    [booking_cancellation_agent, faq_agent, baggage_agent, triage_agent]
+)
 booking_cancellation_agent.handoffs.extend(
     [
         seat_special_services_agent,
         refunds_compensation_agent,
+        baggage_agent,
         triage_agent,
     ]
 )
-refunds_compensation_agent.handoffs.extend([faq_agent, triage_agent])
+refunds_compensation_agent.handoffs.extend([faq_agent, baggage_agent, triage_agent])
+
+AGENTS = (
+    triage_agent,
+    faq_agent,
+    seat_special_services_agent,
+    flight_information_agent,
+    booking_cancellation_agent,
+    refunds_compensation_agent,
+    baggage_agent,
+)

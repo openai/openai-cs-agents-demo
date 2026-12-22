@@ -59,6 +59,7 @@ coverage.xml
 local_settings.py
 db.sqlite3
 db.sqlite3-journal
+python-backend/*.sqlite3*
 
 # Flask stuff:
 instance/
@@ -104,6 +105,7 @@ celerybeat.pid
 
 # Environments
 .env
+.env.local
 *.venv*
 env/
 venv/

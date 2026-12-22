@@ -11,8 +11,7 @@ type ChatKitPanelProps = {
   onThreadChange: (threadId: string | null) => void;
 };
 
-const CHATKIT_DOMAIN_KEY =
-  process.env.NEXT_PUBLIC_CHATKIT_DOMAIN_KEY ?? "domain_pk_localhost_dev";
+const CHATKIT_DOMAIN_KEY = process.env.NEXT_PUBLIC_CHATKIT_DOMAIN_KEY?.trim();
 
 const startScreen = {
   greeting: "Hi! I'm your airline assistant. How can I help today?",
@@ -51,7 +50,7 @@ export function ChatKitPanel({
     api: {
       url: "/chatkit",
       fetch: sessionFetch,
-      domainKey: CHATKIT_DOMAIN_KEY,
+      domainKey: CHATKIT_DOMAIN_KEY || "domain_pk_localhost_dev",
     },
     composer: {
       placeholder: "Message...",
@@ -114,6 +113,18 @@ export function ChatKitPanel({
     },
   });
 
+  if (
+    !CHATKIT_DOMAIN_KEY &&
+    typeof window !== "undefined" &&
+    !["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)
+  ) {
+    return (
+      <p role="alert" className="flex-1 p-4 text-red-800">
+        Set NEXT_PUBLIC_CHATKIT_DOMAIN_KEY for this domain and rebuild the UI.
+      </p>
+    );
+  }
+
   return (
     <div className="flex flex-col h-full flex-1 bg-white shadow-sm border border-gray-200 border-t-0 rounded-xl">
       <div className="bg-blue-600 text-white h-12 px-4 flex items-center rounded-t-xl">
@@ -139,7 +150,7 @@ export function ChatKitPanel({
       />
       {error ? (
         <div role="alert" className="p-3 text-sm text-red-800 bg-red-50">
-          {ready ? "Chat was interrupted. Please try again." : "Couldn’t load ChatKit."}{" "}
+          {ready ? "Chat was interrupted. Please try again." : "Couldn’t load ChatKit. Check the domain key and access to cdn.platform.openai.com."}{" "}
           <button className="underline" onClick={() => window.location.reload()}>
             Start a new chat
           </button>

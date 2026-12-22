@@ -18,7 +18,7 @@ export function AgentsList({ agents, currentAgent }: AgentsListProps) {
       title="Available Agents"
       icon={<Bot className="h-4 w-4 text-blue-600" />}
     >
-      <div className="grid grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
         {agents.map((agent) => (
           <Card
             key={agent.name}

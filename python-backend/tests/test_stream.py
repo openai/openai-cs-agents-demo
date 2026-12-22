@@ -66,7 +66,7 @@ class DemoRun:
         self.final_output = "On time."
         self.partial = False
 
-    def start(self, agent, inputs, *, context):
+    def start(self, agent, inputs, *, context, max_turns):
         self.current_agent = agent
         self.input_guardrail_results = [
             InputGuardrailResult(
@@ -118,7 +118,6 @@ class StreamTests(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.server = AirlineServer()
         self.thread = await self.server.ensure_thread(None, {})
-        self.state = self.server._state_for_thread(self.thread.id)
         self.message = UserMessageItem(
             id="demo",
             created_at=datetime.now(),
@@ -178,7 +177,7 @@ class StreamTests(IsolatedAsyncioTestCase):
         )
         self.assertEqual(snapshot["events"][1]["metadata"]["tool_args"], "not JSON")
         self.assertEqual(snapshot["events"][2]["metadata"]["call_id"], "call")
-        self.assertEqual(len(self.state.input_items), 2)
+        self.assertEqual(len((await self.server._state_for_thread(self.thread.id)).input_items), 2)
 
     async def test_tool_visible_before_next_model_response_and_rolled_back_on_stop(self):
         self.demo.steps = [flight_call("pending")]
@@ -190,11 +189,14 @@ class StreamTests(IsolatedAsyncioTestCase):
                 async for event in stream:
                     if getattr(event, "name", None) == "runner_state_update":
                         break
-            self.assertEqual([e.content for e in self.state.events], ["flight_status_tool"])
+            self.assertEqual(
+                [e.content for e in (await self.server._state_for_thread(self.thread.id)).events],
+                ["flight_status_tool"],
+            )
             self.assertFalse(self.demo.finish.is_set())
         finally:
             await stream.aclose()
-        self.assertEqual(self.state.events, [])
+        self.assertEqual((await self.server._state_for_thread(self.thread.id)).events, [])
 
     async def test_failure_does_not_replay_inputs_or_leave_pending_tasks(self):
         for error in [
@@ -213,8 +215,12 @@ class StreamTests(IsolatedAsyncioTestCase):
                 self.assertFalse(events[-1].allow_retry)
                 self.assertNotIn("private", str(events))
                 self.assertIn("thread.item.removed", [event.type for event in events])
-                self.assertEqual(self.state.input_items, [])
-                self.assertIsNone(self.state.context.flight_number)
+                self.assertEqual(
+                    (await self.server._state_for_thread(self.thread.id)).input_items, []
+                )
+                self.assertIsNone(
+                    (await self.server._state_for_thread(self.thread.id)).context.flight_number
+                )
                 self.assertEqual(asyncio.all_tasks() - before, set())
 
     async def test_cancel_mid_run_and_reject_overlapping_turn(self):
@@ -228,9 +234,11 @@ class StreamTests(IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(pending, timeout=2)
         self.assertTrue(self.demo.cancelled)
-        self.assertFalse(self.state.responding)
-        self.assertEqual(self.state.input_items, [])
-        self.assertIsNone(self.state.context.flight_number)
+        self.assertFalse(self.thread.id in self.server._responding)
+        self.assertEqual((await self.server._state_for_thread(self.thread.id)).input_items, [])
+        self.assertIsNone(
+            (await self.server._state_for_thread(self.thread.id)).context.flight_number
+        )
         self.assertEqual(asyncio.all_tasks() - before, set())
         await self.collect()
         self.assertEqual(self.demo.inputs, [{"content": "Status?", "role": "user"}])
@@ -243,7 +251,7 @@ class StreamTests(IsolatedAsyncioTestCase):
         self.assertIsInstance(await anext(stream), ProgressUpdateEvent)
         await asyncio.wait_for(stream.aclose(), timeout=2)
         self.assertTrue(self.demo.cancelled)
-        self.assertFalse(self.state.responding)
+        self.assertFalse(self.thread.id in self.server._responding)
         self.assertEqual(asyncio.all_tasks() - before, set())
 
     async def test_partial_item_completed_by_final_text(self):
@@ -275,13 +283,20 @@ class StreamTests(IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["events_delta"], snapshot["events"])
         await stream.aclose()
         await subscription.aclose()
-        self.assertFalse(self.server._listeners)
-        new_listener = self.server.register_listener(self.thread.id)
-        self.assertTrue(new_listener.empty())
-        self.server.unregister_listener(self.thread.id, new_listener)
+        self.assertFalse(await self.server.store.has_listeners(self.thread.id))
+        renewed = subscribe(self.thread.id, session)
+        response = await chatkit_state_stream(self.thread.id, session, await anext(renewed))
+        stream = response.body_iterator
+        self.assertEqual((await read())["events"], snapshot["events"])
+        await stream.aclose()
+        await renewed.aclose()
 
     async def test_guardrail_broadcast_includes_only_the_failed_check(self):
-        listener = self.server.register_listener(self.thread.id)
+        session = Session(time.monotonic() + 60, server=self.server)
+        listener = subscribe(self.thread.id, session)
+        response = await chatkit_state_stream(self.thread.id, session, await anext(listener))
+        stream = response.body_iterator
+        await anext(stream)
         self.demo.error = InputGuardrailTripwireTriggered(
             InputGuardrailResult(
                 guardrail=triage_agent.input_guardrails[0],
@@ -292,11 +307,15 @@ class StreamTests(IsolatedAsyncioTestCase):
         events = await self.collect()
         self.assertEqual(events[-2].name, "runner_state_update")
         self.assertIn("airline travel", events[-1].item.content[0].text)
-        self.assertEqual(self.state.input_items, [])
-        self.assertIsNone(self.state.context.flight_number)
-        self.assertEqual(listener.qsize(), 1)
-        snapshot = listener.get_nowait()
+        self.assertEqual((await self.server._state_for_thread(self.thread.id)).input_items, [])
+        self.assertIsNone(
+            (await self.server._state_for_thread(self.thread.id)).context.flight_number
+        )
+        snapshot = json.loads(
+            (await asyncio.wait_for(anext(stream), timeout=2)).removeprefix("data: ")
+        )
         self.assertEqual([g["passed"] for g in snapshot["guardrails"]], [False])
         self.assertEqual(asyncio.all_tasks() - before, set())
-        self.server.unregister_listener(self.thread.id, listener)
-        self.assertFalse(self.server._listeners)
+        await stream.aclose()
+        await listener.aclose()
+        self.assertFalse(await self.server.store.has_listeners(self.thread.id))

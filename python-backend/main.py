@@ -4,13 +4,16 @@ import asyncio
 import json
 import os
 import secrets
+import sqlite3
 import time
-from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
-from anyio import fail_after
+from anyio import CancelScope, fail_after
 from chatkit.server import NonStreamingResult, StreamingResult
 from chatkit.store import NotFoundError
 from chatkit.types import (
@@ -21,11 +24,13 @@ from chatkit.types import (
 )
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from filelock import Timeout
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import ClientDisconnect
 from starlette.types import Message, Send
 
 from airline.agents import (
+    baggage_agent,
     booking_cancellation_agent,
     faq_agent,
     flight_information_agent,
@@ -41,6 +46,7 @@ from airline.context import (
 )
 from chat_requests import read_operation
 from server import AirlineServer
+from sqlite_store import Database, SQLiteStore, ThreadInUse
 
 # The Agents SDK reads this on the first trace, including nested guardrail runs.
 os.environ.setdefault("OPENAI_AGENTS_DISABLE_TRACING", "1")
@@ -59,30 +65,67 @@ RUN_SECONDS = 180
 NO_STORE = {"Cache-Control": "no-store"}
 
 
+database = Database(os.getenv("CHATKIT_DB_PATH", ":memory:"))
+UI_ORIGINS = {host: f"http://{host}" for host in UI_HOSTS}
+if origin := os.getenv("DEMO_UI_ORIGIN"):
+    public = urlsplit(origin)
+    if (
+        public.scheme != "https"
+        or not public.hostname
+        or public.username is not None
+        or origin != f"https://{public.netloc}"
+    ):
+        raise ValueError("DEMO_UI_ORIGIN must be an HTTPS origin without a path")
+    UI_ORIGINS[public.netloc] = origin
+
+
 @dataclass
 class Session:
-    """Single-process demo. The entire store and runner belong to one browser."""
+    """Request-local view of a browser session shared by the workers."""
 
     expires: float
-    server: AirlineServer = field(default_factory=AirlineServer)
-    running: bool = False
-    listeners: int = 0
+    server: AirlineServer
+    context: dict[str, Any] = field(default_factory=dict)
 
-    async def make_room(self) -> None:
-        ids = self.server.store.thread_ids
-        # ChatKit creates a new thread lazily, after it sends the stream headers.
-        if len(ids) + int(self.running) < MAX_THREADS:
-            return
-        for thread_id in ids:
-            if not self.running and not self.server.has_listeners(thread_id):
-                await self.server.store.delete_thread(thread_id, {})
-                self.server.forget_thread(thread_id)
-                return
-        raise HTTPException(429, "Too many active threads")
+    async def finish_turn(self) -> None:
+        # A failed ASGI send can suspend an SDK generator at a yield.
+        with CancelScope(shield=True):
+            if stream := self.context.pop("agent_stream", None):
+                await stream.aclose()
 
+    def writer(self, status: int = 429):
+        store = self.server.store
+        try:
+            return store.database.session_lock(store.owner).acquire()
+        except Timeout as exc:
+            raise HTTPException(status, "Session in use") from exc
 
-_sessions: dict[str, Session] = {}
-_run_times: deque[float] = deque()
+    async def reserve(self, *, create: bool, run: bool) -> None:
+        store = self.server.store
+        owner = store.owner
+
+        def claim(db: sqlite3.Connection):
+            if run:
+                now = time.time()
+                db.execute("DELETE FROM runs WHERE started <= ?", (now - 60,))
+                if db.execute("SELECT count(*) FROM runs").fetchone()[0] >= MAX_RUNS_PER_MINUTE:
+                    raise HTTPException(429, "Too many chat requests")
+                db.execute("INSERT INTO runs VALUES (?)", (now,))
+            if create:
+                threads = db.execute(
+                    "SELECT id FROM threads WHERE owner = ? ORDER BY rowid", (owner,)
+                ).fetchall()
+                if len(threads) >= MAX_THREADS:
+                    active = store.database.active_listeners(db, owner)
+                    for (thread_id,) in threads:
+                        if thread_id not in active:
+                            db.execute(
+                                "DELETE FROM threads WHERE owner = ? AND id = ?", (owner, thread_id)
+                            )
+                            return
+                    raise HTTPException(429, "Too many active threads")
+
+        await self.server.store.database.transaction(claim)
 
 
 def check_origin(request: Request) -> None:
@@ -92,15 +135,25 @@ def check_origin(request: Request) -> None:
     sites = request.headers.getlist("sec-fetch-site")
     if len(request.headers.getlist("host")) != 1 or sites not in ([], ["same-origin"]):
         raise HTTPException(403, "Invalid origin")
-    if forwarded and (len(forwarded) != 1 or forwarded[0] not in UI_HOSTS):
+    if forwarded and (len(forwarded) != 1 or forwarded[0] not in UI_ORIGINS):
         raise HTTPException(403, "Invalid proxy host")
-    allowed = {f"http://{host}" for host in forwarded or UI_HOSTS}
+    allowed = {UI_ORIGINS[host] for host in forwarded or UI_ORIGINS}
     if origins and (len(origins) != 1 or origins[0] not in allowed):
         raise HTTPException(403, "Invalid origin")
 
 
 app = FastAPI()
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
+hosts = ["localhost", "127.0.0.1", "[::1]"]
+if backend := os.getenv("DEMO_BACKEND_HOST"):
+    if "*" in backend or not backend.strip():
+        raise ValueError("DEMO_BACKEND_HOST must name one backend host")
+    hosts.append(backend)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
+
+
+@app.exception_handler(ThreadInUse)
+async def in_use(request: Request, exc: ThreadInUse) -> Response:
+    return JSONResponse({"detail": "Thread in use"}, status_code=409, headers=NO_STORE)
 
 
 @app.exception_handler(NotFoundError)
@@ -108,17 +161,56 @@ async def not_found(request: Request, exc: NotFoundError) -> Response:
     return JSONResponse({"detail": "Not found"}, status_code=404, headers=NO_STORE)
 
 
-def lookup_session(request: Request) -> Session | None:
+def owner_id(token: str) -> str:
+    return sha256(token.encode()).hexdigest()
+
+
+async def lookup_session(request: Request, response: Response | None = None) -> Session | None:
     check_origin(request)
-    now = time.monotonic()
-    for token, session in list(_sessions.items()):
-        if session.expires <= now:
-            del _sessions[token]
-    return _sessions.get(request.cookies.get(SESSION_COOKIE, ""))
+    token = request.cookies.get(SESSION_COOKIE, "")
+
+    def lookup(db: sqlite3.Connection):
+        now = time.time()
+        db.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
+        row = db.execute(
+            "SELECT expires FROM sessions WHERE owner = ?", (owner_id(token),)
+        ).fetchone()
+        if row:
+            return token, row[0]
+        if response is None:
+            return None
+        if db.execute("SELECT count(*) FROM sessions").fetchone()[0] >= MAX_SESSIONS:
+            raise HTTPException(429, "Too many sessions")
+        fresh = secrets.token_urlsafe(32)
+        expires = now + SESSION_SECONDS
+        db.execute("INSERT INTO sessions VALUES (?, ?)", (owner_id(fresh), expires))
+        return fresh, expires
+
+    result = await database.transaction(lookup)
+    if result is None:
+        return None
+    current, expires = result
+    if response is not None and current != token:
+        forwarded = request.headers.get("x-forwarded-host", "")
+        response.set_cookie(
+            SESSION_COOKIE,
+            current,
+            max_age=SESSION_SECONDS,
+            path="/chatkit",
+            httponly=True,
+            samesite="strict",
+            secure=request.url.scheme == "https"
+            or UI_ORIGINS.get(forwarded, "").startswith("https://"),
+        )
+    # Persist wall-clock expiry across restarts, use a monotonic deadline for streams.
+    return Session(
+        time.monotonic() + (expires - time.time()),
+        AirlineServer(SQLiteStore(database, owner_id(current))),
+    )
 
 
 async def get_session(request: Request) -> Session:
-    session = lookup_session(request)
+    session = await lookup_session(request)
     if session is None:
         raise HTTPException(401, "Reload to start a session")
     return session
@@ -129,26 +221,12 @@ SessionDep = Annotated[Session, Depends(get_session)]
 
 @app.get("/chatkit/bootstrap")
 async def chatkit_bootstrap(request: Request, response: Response) -> dict[str, Any]:
-    session = lookup_session(request)
-    if session is None:
-        if len(_sessions) >= MAX_SESSIONS:
-            raise HTTPException(429, "Too many sessions")
-        token = secrets.token_urlsafe(32)
-        session = Session(time.monotonic() + SESSION_SECONDS)
-        _sessions[token] = session
-        asyncio.get_running_loop().call_later(SESSION_SECONDS, _sessions.pop, token, None)
-        response.set_cookie(
-            SESSION_COOKIE,
-            token,
-            max_age=SESSION_SECONDS,
-            path="/chatkit",
-            httponly=True,
-            samesite="strict",
-            secure=request.url.scheme == "https",
-        )
+    session = await lookup_session(request, response)
+    assert session is not None
     response.headers.update(NO_STORE)
-    await session.make_room()
-    return await session.server.snapshot(None, {})
+    with session.writer():
+        await session.reserve(create=True, run=False)
+        return await session.server.snapshot(None, {})
 
 
 async def process_operation(
@@ -163,57 +241,40 @@ async def process_operation(
         raise HTTPException(401, "Session expired")
     server = session.server
     thread_id = getattr(operation.params, "thread_id", None)
-    if thread_id is not None:
-        # The SDK defers streaming reads. Check access before sending HTTP 200.
-        await server.store.load_thread(thread_id, {})
-        if isinstance(operation, (ThreadsDeleteReq, ThreadsUpdateReq)) and (
-            session.running or server.has_listeners(thread_id)
-        ):
-            raise HTTPException(409, "Thread in use")
-        if is_streaming_req(operation) and server.store.item_count(thread_id) >= MAX_ITEMS:
-            raise HTTPException(429, "Reload to start a new thread")
-
     streaming = is_streaming_req(operation)
-    if streaming:
-        now = time.monotonic()
-        while _run_times and _run_times[0] <= now - 60:
-            _run_times.popleft()
-        if session.running or len(_run_times) >= MAX_RUNS_PER_MINUTE:
-            raise HTTPException(429, "Too many chat requests")
-        if isinstance(operation, ThreadsCreateReq):
-            await session.make_room()
-        _run_times.append(now)
-        session.running = True
-
-    # A request-scoped yield dependency keeps the slot until the stream closes.
-    context: dict[str, Any] = {}
-    try:
-        result = await server.process(payload, context)
-        if isinstance(operation, ThreadsDeleteReq):
-            server.forget_thread(operation.params.thread_id)
-        yield result
-    finally:
+    editing = isinstance(operation, (ThreadsDeleteReq, ThreadsUpdateReq))
+    # Keep the browser's writer slot until the entire stream and SDK cleanup finish.
+    with session.writer(409 if editing else 429) if streaming or editing else nullcontext():
+        if thread_id is not None:
+            await server.store.load_thread(thread_id, {})
+            if isinstance(operation, ThreadsUpdateReq) and await server.store.has_listeners(
+                thread_id
+            ):
+                raise HTTPException(409, "Thread in use")
+            if streaming and await server.store.item_count(thread_id) >= MAX_ITEMS:
+                raise HTTPException(429, "Reload to start a new thread")
         if streaming:
-            # A broken send can suspend the SDK generator at a yield. Stop the
-            # background run before a new request can acquire the same session.
-            try:
-                stream = context.pop("agent_stream", None)
-                if stream is not None:
-                    await stream.aclose()
-            finally:
-                session.running = False
+            await session.reserve(create=isinstance(operation, ThreadsCreateReq), run=True)
+        try:
+            yield await server.process(payload, session.context)
+        finally:
+            if streaming:
+                await session.finish_turn()
 
 
 class SessionStream(StreamingResponse):
     """Bound the entire send, including waits for the client and buffered chunks."""
 
-    def __init__(self, source: AsyncIterable[str | bytes], deadline: float):
-        self.deadline = deadline
+    def __init__(self, source: AsyncIterable[str | bytes], session: Session):
+        self.session = session
+        self.deadline = session.expires
+        if isinstance(source, StreamingResult):
+            self.deadline = min(session.expires, time.monotonic() + RUN_SECONDS)
         # Prevent the Next proxy from buffering the stream past the session deadline.
         super().__init__(
             source,
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-store, no-transform"},
+            headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"},
         )
 
     async def stream_response(self, send: Send) -> None:
@@ -237,6 +298,8 @@ class SessionStream(StreamingResponse):
         except TimeoutError:
             if sending:
                 raise ClientDisconnect from None
+            # The browser can refresh the snapshot immediately after the closing write.
+            await self.session.finish_turn()
             # A stalled transport must not retain its session on the closing write.
             async with asyncio.timeout(1):
                 await send({"type": "http.response.body", "body": b""})
@@ -248,7 +311,7 @@ async def chatkit_endpoint(
     session: SessionDep,
 ) -> Response:
     if isinstance(result, StreamingResult):
-        return SessionStream(result, min(session.expires, time.monotonic() + RUN_SECONDS))
+        return SessionStream(result, session)
     return Response(content=result.json, media_type="application/json", headers=NO_STORE)
 
 
@@ -258,44 +321,66 @@ async def chatkit_state(thread_id: str, session: SessionDep, response: Response)
     return await session.server.snapshot(thread_id, {})
 
 
-async def subscribe(thread_id: str, session: SessionDep) -> AsyncGenerator[asyncio.Queue, None]:
-    # A disconnect during the response headers never starts the body iterator.
-    # Tie the reservation to the request so it is released even in that case.
-    server = session.server
-    await server.store.load_thread(thread_id, {})
-    if session.listeners >= MAX_LISTENERS:
+async def subscribe(thread_id: str, session: SessionDep) -> AsyncGenerator[AirlineServer, None]:
+    store = session.server.store
+    # Reuse a bounded set of paths. Unix file locks leave their inode on disk.
+    for slot in range(MAX_LISTENERS):
+        key = f"{store.owner}-{slot}"
+        try:
+            claim = store.database.session_lock(key).acquire()
+            break
+        except Timeout:
+            continue
+    else:
         raise HTTPException(429, "Too many state streams")
-    queue = server.register_listener(thread_id)
-    session.listeners += 1
-    try:
-        yield queue
-    finally:
-        server.unregister_listener(thread_id, queue)
-        session.listeners -= 1
+
+    def listen(db: sqlite3.Connection):
+        if not db.execute(
+            "SELECT 1 FROM threads WHERE owner = ? AND id = ?", (store.owner, thread_id)
+        ).fetchone():
+            raise NotFoundError("Thread not found")
+        # Holding this slot proves that any previous reservation is abandoned.
+        db.execute(
+            "INSERT OR REPLACE INTO listeners VALUES (?, ?, ?)", (key, store.owner, thread_id)
+        )
+
+    with claim:
+        await store.database.transaction(listen)
+        try:
+            yield session.server
+        finally:
+            with CancelScope(shield=True):
+                await store.database.query("DELETE FROM listeners WHERE id = ?", key)
 
 
 @app.get("/chatkit/state/stream")
 async def chatkit_state_stream(
-    thread_id: str, session: SessionDep, queue: Annotated[asyncio.Queue, Depends(subscribe)]
+    thread_id: str, session: SessionDep, server: Annotated[AirlineServer, Depends(subscribe)]
 ):
-    initial = await session.server.snapshot(thread_id, {})
+    initial = await server.snapshot(thread_id, {})
 
     async def event_generator():
-        previous = initial["events"]
-        yield f"data: {json.dumps(initial, default=str)}\n\n"
+        # A different worker can publish each turn. Derive the delta from
+        # the last snapshot this listener received, including after a rollback.
+        previous = initial
+        yield f"data: {json.dumps(initial)}\n\n"
         while True:
-            snapshot = await queue.get()
-            events = snapshot["events"]
-            # Slow listeners skip intermediate snapshots. Compute their delta
-            # from what they actually saw, resetting after an interrupted turn.
-            start = len(previous)
-            if start and (len(events) < start or events[start - 1]["id"] != previous[-1]["id"]):
-                start = 0
-            payload = {**snapshot, "events_delta": events[start:]}
-            previous = events
-            yield f"data: {json.dumps(payload, default=str)}\n\n"
+            await asyncio.sleep(0.5)
+            try:
+                current = await server.snapshot(thread_id, {})
+            except NotFoundError:
+                return
+            if current != previous:
+                # A failed turn can be replaced between polls. Resend a full
+                # snapshot in that case, just as on the initial connection.
+                count = len(previous["events"])
+                if current["events"][:count] != previous["events"]:
+                    count = 0
+                payload = {**current, "events_delta": current["events"][count:]}
+                yield f"data: {json.dumps(payload)}\n\n"
+                previous = current
 
-    return SessionStream(event_generator(), session.expires)
+    return SessionStream(event_generator(), session)
 
 
 @app.get("/health")
@@ -307,6 +392,7 @@ __all__ = [
     "AirlineAgentChatContext",
     "AirlineAgentContext",
     "app",
+    "baggage_agent",
     "booking_cancellation_agent",
     "create_initial_context",
     "faq_agent",

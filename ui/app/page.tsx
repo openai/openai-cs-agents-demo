@@ -42,7 +42,11 @@ export default function Home() {
       }
     };
     source.onerror = () => setFailed(true);
-    return () => source.close();
+    return () => {
+      source.onmessage = null;
+      source.onerror = null;
+      source.close();
+    };
   }, [threadId, retry]);
 
   if (!initial) {
@@ -72,6 +76,7 @@ export default function Home() {
       <ChatKitPanel
         initialThreadId={initial.thread_id}
         onThreadChange={(id) => {
+          setState(null);
           setFailed(false);
           setThreadId(id);
         }}

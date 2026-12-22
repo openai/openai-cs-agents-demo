@@ -28,6 +28,7 @@ jobs:
           uv run --locked ty check . ../e2e/offline.py
           uv run --locked pytest
       - run: npm run --prefix ui typecheck
+      - run: npm test --prefix ui
       - run: npm run --prefix ui build
       - name: Run offline browser integration
         run: npm test --prefix e2e

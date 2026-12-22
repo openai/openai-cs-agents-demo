@@ -15,6 +15,7 @@ from agents import (
 from agents.testing import ScriptedModel, assistant_message
 from agents.tracing.provider import DefaultTraceProvider
 from chatkit.types import (
+    ClientEffectEvent,
     ErrorEvent,
     InferenceOptions,
     ThreadItemDoneEvent,
@@ -77,8 +78,9 @@ def test_missing_user_message_cannot_replay_previous_request(monkeypatch):
     async def resume():
         server = AirlineServer()
         thread = await server.ensure_thread(None, {})
-        state = server._state_for_thread(thread.id)
+        state = await server._state_for_thread(thread.id)
         state.input_items.append({"role": "user", "content": "Cancel my flight."})
+        await server.store.save_state(thread.id, state.serialize())
         assert [event async for event in server.respond(thread, None, {})] == []
 
     asyncio.run(resume())
@@ -143,7 +145,7 @@ def test_incomplete_check_cannot_reach_next_turn(monkeypatch, failure):
         events = [event async for event in server.respond(thread, message, {})]
         assert isinstance(events[-1], ErrorEvent)
         assert not events[-1].allow_retry
-        assert server._state_for_thread(thread.id).input_items == []
+        assert (await server._state_for_thread(thread.id)).input_items == []
         assert not airline.calls
         monkeypatch.setattr(jailbreak_guardrail_agent, "model", ScriptedModel([[safe]]))
         async for _ in server.respond(thread, user_message(thread, "Hi"), {}):
@@ -181,22 +183,25 @@ def test_rejected_stream_never_starts_airline_model(monkeypatch, blocked_by):
     async def exercise_stream():
         server = AirlineServer()
         thread = await server.ensure_thread(None, {})
-        updates = server.register_listener(thread.id)
-        state = server._state_for_thread(thread.id)
+        state = await server._state_for_thread(thread.id)
         state.current_agent_name = seat_special_services_agent.name
         state.context.seat_number = "23A"
         state.input_items.append({"role": "assistant", "content": "Which seat?"})
+        await server.store.save_state(thread.id, state.serialize())
         message = user_message(thread, text)
         events = [event async for event in server.respond(thread, message, {})]
+        state = await server._state_for_thread(thread.id)
         model.stream_response.assert_not_called()
         assert state.context.seat_number == "23A"
         assert state.current_agent_name == seat_special_services_agent.name
         assert state.events == []
         assert state.input_items == [{"role": "assistant", "content": "Which seat?"}]
         assert [(g.name, g.passed) for g in state.guardrails] == [(blocked_by.name, False)]
-        assert updates.get_nowait()["guardrails"] == [state.guardrails[0].model_dump()]
-        assert [e.type for e in events if e.type.startswith("thread.")] == ["thread.item.done"]
-        assert isinstance(events[-1], ThreadItemDoneEvent)
-        assert "Sorry, I can only answer" in events[-1].item.model_dump_json()
+        updates = [e for e in events if isinstance(e, ClientEffectEvent)]
+        assert not any(e.name == "runner_event_delta" for e in updates)
+        assert updates[-1].data["guardrails"] == [state.guardrails[0].model_dump()]
+        replies = [e for e in events if isinstance(e, ThreadItemDoneEvent)]
+        assert len(replies) == 1
+        assert "Sorry, I can only answer" in replies[0].item.model_dump_json()
 
     asyncio.run(asyncio.wait_for(exercise_stream(), timeout=5))

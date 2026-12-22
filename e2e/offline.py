@@ -59,9 +59,9 @@ def seat_reply(item):
     if item.get("call_id") == "seats":
         return function_call("display_seat_map", booking, call_id="map")
     if item.get("call_id") == "map":
-        return assistant_message("Please choose a seat.")
+        return assistant_message("Please choose a seat.", item_id="seat-map")
     if item.get("call_id") == "change":
-        return assistant_message("Your seat has been updated.")
+        return assistant_message("Your seat has been updated.", item_id="seat-change")
     if (
         item.get("content")
         == "Please move me to seat 15A on flight FLT-123 for confirmation LL0EZ6."

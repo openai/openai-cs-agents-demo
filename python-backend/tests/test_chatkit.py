@@ -307,6 +307,44 @@ def test_broken_pipe_during_delivery_restores_the_original_thread(workers, cutof
     assert model.calls[0].input == [{"role": "user", "content": "Bag allowance?"}]
 
 
+def test_worker_exit_after_assistant_output_preserves_last_complete_turn(workers):
+    client, first, second = workers
+    thread_id = client.get("/chatkit/bootstrap").json()["thread_id"]
+    params = {"thread_id": thread_id}
+    welcome = ScriptedModel([[assistant_message("Welcome.", item_id="first")]])
+    send(client, thread_id, "Hello", welcome)
+    original = client.get("/chatkit/state", params=params).json()
+
+    # Simulate losing the worker after delivery, before either commit or cleanup.
+    interrupted = ScriptedModel(
+        [
+            [function_call(handoff(baggage_agent).tool_name, {}, call_id="transfer")],
+            [assistant_message("Uncommitted reply.", item_id="interrupted")],
+        ]
+    )
+    with (
+        patch.object(SQLiteStore, "save_state", side_effect=OSError("worker stopped")),
+        patch.object(SQLiteStore, "discard_preview", return_value=None),
+    ):
+        stream(client, message(thread_id, "Lost bag"), interrupted, expect_error=True)
+    assert asyncio.run(first.query("SELECT count(*) FROM previews")) == [(1,)]
+
+    main.database = second
+    owner = main.owner_id(client.cookies[main.SESSION_COOKIE])
+    # An unrelated edit by the same browser also holds its writer lock.
+    with second.session_lock(owner):
+        assert client.get("/chatkit/state", params=params).json() == original
+    assert client.get("/chatkit/state", params=params).json() == original
+    history = client.post("/chatkit", json={"type": "items.list", "params": params}).json()
+    assert [i["id"] for i in history["data"] if i["type"] == "assistant_message"] == ["first"]
+    retry = ScriptedModel([[assistant_message("Next reply.", item_id="next")]])
+    send(client, thread_id, "Next", retry)
+    assert "Welcome." in json.dumps(retry.calls[0].input)
+    assert "Lost bag" not in json.dumps(retry.calls[0].input)
+    assert retry.calls[0].system_instructions == welcome.calls[0].system_instructions
+    assert not asyncio.run(first.query("SELECT * FROM previews"))
+
+
 def test_baggage_routing_and_lookup(workers):
     client, _, _ = workers
     snapshot = client.get("/chatkit/bootstrap").json()

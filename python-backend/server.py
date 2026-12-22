@@ -204,8 +204,8 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         super().__init__(store or SQLiteStore())
         self._responding: set[str] = set()
 
-    async def _state_for_thread(self, thread_id: str) -> ConversationState:
-        data = await self.store.load_state(thread_id)
+    async def _state_for_thread(self, thread_id: str, *, live: bool = True) -> ConversationState:
+        data = await self.store.load_state(thread_id, live=live)
         if data is None:
             return ConversationState()
         state, bookings = _STATE.validate_json(data)
@@ -221,22 +221,13 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         await self.store.save_thread(thread, context)
         return thread
 
-    async def rollback_pending(self, context: dict[str, Any]) -> None:
-        pending = context.pop("runner_checkpoint", None)
-        if pending is not None:
-            thread_id, checkpoint = pending
-            with CancelScope(shield=True):
-                await self.store.restore_turn(
-                    thread_id, checkpoint, context.pop("runner_output_ids", set())
-                )
-
     async def _publish(
         self,
         thread_id: str,
         state: ConversationState,
         new_events: list[AgentEvent],
     ) -> AsyncIterator[ClientEffectEvent]:
-        await self.store.save_state(thread_id, state.serialize())
+        await self.store.preview_state(thread_id, state.serialize())
         yield ClientEffectEvent(
             name="runner_state_update",
             data={
@@ -356,6 +347,10 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         context["agent_stream"] = stream
         return stream
 
+    async def handle_stream_cancelled(self, thread, pending_items, context) -> None:
+        # ChatKit defaults to saving partial replies. This demo discards interrupted turns.
+        return
+
     async def _respond(
         self,
         thread: ThreadMetadata,
@@ -371,17 +366,17 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
 
         self._responding.add(thread.id)
         try:
-            state = await self._state_for_thread(thread.id)
-            context["runner_checkpoint"] = (thread.id, state.serialize())
-            async with aclosing(self._run_turn(thread, input_user_message, context, state)) as turn:
+            state = await self._state_for_thread(thread.id, live=False)
+            async with (
+                self.store.pending_turn(thread.id, context) as outputs,
+                aclosing(self._run_turn(thread, input_user_message, context, state)) as turn,
+            ):
                 async for event in turn:
                     yield event
-            # Commit only after ChatKit has delivered the last item and effect.
-            context.pop("runner_checkpoint", None)
-            context.pop("runner_output_ids", None)
+                # Commit only after ChatKit has delivered the last item and effect.
+                await self.store.save_state(thread.id, state.serialize(), outputs)
         finally:
             self._responding.discard(thread.id)
-            await self.rollback_pending(context)
 
     async def _run_turn(
         self,
@@ -415,7 +410,7 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         state.guardrails = []
         committed = False
         try:
-            await self.store.save_state(thread.id, state.serialize())
+            await self.store.preview_state(thread.id, state.serialize())
             yield ClientEffectEvent(name="runner_bind_thread", data={"thread_id": thread.id})
             result = Runner.run_streamed(agent, inputs, context=chat_context, max_turns=16)
             # Only the starting agent runs input checks, even if we hand off.

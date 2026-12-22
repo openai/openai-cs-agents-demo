@@ -90,11 +90,8 @@ class Session:
     async def finish_turn(self) -> None:
         # A failed ASGI send can suspend an SDK generator at a yield.
         with CancelScope(shield=True):
-            try:
-                if stream := self.context.pop("agent_stream", None):
-                    await stream.aclose()
-            finally:
-                await self.server.rollback_pending(self.context)
+            if stream := self.context.pop("agent_stream", None):
+                await stream.aclose()
 
     def writer(self, status: int = 429):
         store = self.server.store

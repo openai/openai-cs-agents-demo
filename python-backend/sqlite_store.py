@@ -1,7 +1,8 @@
 """One SQLite connection per worker. Every ChatKit store belongs to one browser."""
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable, Iterable
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -9,6 +10,7 @@ from typing import Any, TypeVar
 from uuid import uuid4
 from weakref import finalize
 
+from anyio import CancelScope
 from chatkit.store import NotFoundError, Store
 from chatkit.types import Attachment, Page, ThreadItem, ThreadMetadata
 from filelock import FileLock, Timeout
@@ -19,6 +21,10 @@ Context = dict[str, Any]
 T = TypeVar("T")
 _ITEM = TypeAdapter(ThreadItem)
 _ATTACHMENT = TypeAdapter(Attachment)
+_SAVE_ITEM = (
+    "INSERT INTO items(owner, thread_id, id, created, data) VALUES (?, ?, ?, ?, ?) "
+    "ON CONFLICT(owner, thread_id, id) DO UPDATE SET data = excluded.data"
+)
 
 
 class ThreadInUse(Exception):
@@ -28,7 +34,8 @@ class ThreadInUse(Exception):
 class Database:
     def __init__(self, path: str | Path = ":memory:") -> None:
         self._lock = Lock()
-        self._temp = TemporaryDirectory() if path == ":memory:" else None
+        self.shared = path != ":memory:"
+        self._temp = None if self.shared else TemporaryDirectory()
         self._lock_dir = Path(self._temp.name if self._temp else f"{path}.locks")
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         finalize(self, self._db.close)
@@ -40,6 +47,11 @@ class Database:
                 owner TEXT REFERENCES sessions(owner) ON DELETE CASCADE,
                 id TEXT, created REAL, metadata TEXT NOT NULL, state BLOB,
                 PRIMARY KEY (owner, id)
+            );
+            CREATE TABLE IF NOT EXISTS previews (
+                owner TEXT, thread_id TEXT, state BLOB NOT NULL,
+                PRIMARY KEY (owner, thread_id),
+                FOREIGN KEY (owner, thread_id) REFERENCES threads(owner, id) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS listeners (
                 id TEXT PRIMARY KEY, owner TEXT, thread_id TEXT,
@@ -105,31 +117,76 @@ class SQLiteStore(Store[Context]):
     def generate_thread_id(self, context: Context) -> str:
         return f"thr_{uuid4().hex}"
 
-    async def load_state(self, thread_id: str) -> bytes | None:
-        rows = await self._query("SELECT state FROM threads WHERE owner = ? AND id = ?", thread_id)
+    @asynccontextmanager
+    async def pending_turn(
+        self, thread_id: str, context: Context
+    ) -> AsyncGenerator[Iterable[tuple], None]:
+        # A session has one writer. Clear abandoned previews before reusing the
+        # publisher lock. In-memory previews disappear with their process.
+        if self.database.shared:
+            await self._query("DELETE FROM previews WHERE owner = ?")
+        lock = self.database.session_lock(f"{self.owner}-preview")
+        with lock if self.database.shared else nullcontext():
+            context["runner_outputs"] = {}
+            try:
+                yield context["runner_outputs"].values()
+            except BaseException:
+                with CancelScope(shield=True):
+                    await self.discard_preview(thread_id)
+                raise
+            finally:
+                context.pop("runner_outputs")
+
+    async def load_state(self, thread_id: str, *, live: bool = True) -> bytes | None:
+        sql = (
+            "SELECT t.state, p.state FROM threads t LEFT JOIN previews p "
+            "ON p.owner = t.owner AND p.thread_id = t.id WHERE t.owner = ? AND t.id = ?"
+        )
+        rows = await self._query(sql, thread_id)
         if not rows:
             raise NotFoundError("Thread not found")
-        return rows[0][0]
+        committed, preview = rows[0]
+        if not live or preview is None:
+            return committed
+        if not self.database.shared:
+            return preview
 
-    async def save_state(self, thread_id: str, state: bytes) -> None:
-        await self.database.query(
-            "UPDATE threads SET state = ? WHERE owner = ? AND id = ?", state, self.owner, thread_id
-        )
+        def read_live(db: sqlite3.Connection):
+            # Serialize probes so readers cannot mistake each other for the
+            # publisher, or pair an abandoned row with a new publisher's lock.
+            row = db.execute(sql, (self.owner, thread_id)).fetchone()
+            if not row:
+                raise NotFoundError("Thread not found")
+            saved, current = row
+            if current is not None:
+                try:
+                    with self.database.session_lock(f"{self.owner}-preview"):
+                        db.execute("DELETE FROM previews WHERE owner = ?", (self.owner,))
+                except Timeout:
+                    return current
+            return saved
 
-    async def restore_turn(self, thread_id: str, state: bytes, output_ids: set[str]) -> None:
-        # ChatKit saves completed items before delivering them to the client.
-        # Roll them back together with the booking and runner history.
-        def restore(db: sqlite3.Connection):
-            db.executemany(
-                "DELETE FROM items WHERE owner = ? AND thread_id = ? AND id = ?",
-                [(self.owner, thread_id, item_id) for item_id in output_ids],
-            )
+        return await self.database.transaction(read_live)
+
+    async def preview_state(self, thread_id: str, state: bytes) -> None:
+        await self._query("INSERT OR REPLACE INTO previews VALUES (?, ?, ?)", thread_id, state)
+
+    async def discard_preview(self, thread_id: str) -> None:
+        await self._query("DELETE FROM previews WHERE owner = ? AND thread_id = ?", thread_id)
+
+    async def save_state(self, thread_id: str, state: bytes, outputs: Iterable[tuple] = ()) -> None:
+        # Commit ChatKit output, bookings and model history together after delivery.
+        def commit(db: sqlite3.Connection):
+            db.executemany(_SAVE_ITEM, outputs)
             db.execute(
                 "UPDATE threads SET state = ? WHERE owner = ? AND id = ?",
                 (state, self.owner, thread_id),
             )
+            db.execute(
+                "DELETE FROM previews WHERE owner = ? AND thread_id = ?", (self.owner, thread_id)
+            )
 
-        await self.database.transaction(restore)
+        await self.database.transaction(commit)
 
     async def load_thread(self, thread_id: str, context: Context) -> ThreadMetadata:
         rows = await self._query(
@@ -189,19 +246,14 @@ class SQLiteStore(Store[Context]):
         return _page(rows, limit, after, order, _ITEM.validate_json)
 
     async def add_thread_item(self, thread_id: str, item: ThreadItem, context: Context) -> None:
-        if "runner_checkpoint" in context:
-            context.setdefault("runner_output_ids", set()).add(item.id)
         await self.save_item(thread_id, item, context)
 
     async def save_item(self, thread_id: str, item: ThreadItem, context: Context) -> None:
-        await self._query(
-            "INSERT INTO items(owner, thread_id, id, created, data) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(owner, thread_id, id) DO UPDATE SET data = excluded.data",
-            thread_id,
-            item.id,
-            item.created_at.timestamp(),
-            item.model_dump_json(),
-        )
+        row = (self.owner, thread_id, item.id, item.created_at.timestamp(), item.model_dump_json())
+        if "runner_outputs" in context:
+            context["runner_outputs"][item.id] = row
+            return
+        await self.database.query(_SAVE_ITEM, *row)
 
     async def load_item(self, thread_id: str, item_id: str, context: Context) -> ThreadItem:
         rows = await self._query(
@@ -214,6 +266,9 @@ class SQLiteStore(Store[Context]):
         return _ITEM.validate_json(rows[0][0])
 
     async def delete_thread_item(self, thread_id: str, item_id: str, context: Context) -> None:
+        if "runner_outputs" in context:
+            context["runner_outputs"].pop(item_id, None)
+            return
         await self._query(
             "DELETE FROM items WHERE owner = ? AND thread_id = ? AND id = ?", thread_id, item_id
         )

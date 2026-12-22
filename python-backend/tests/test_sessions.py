@@ -429,9 +429,7 @@ def test_interrupted_state_stream_releases_reservation(monkeypatch, part):
 
 
 def test_timed_out_turn_is_rolled_back_before_browser_refresh(monkeypatch):
-    async def stalled_reply(self, thread, input_user_message, context):
-        state = await self._state_for_thread(thread.id)
-        context["runner_checkpoint"] = (thread.id, state.serialize())
+    async def stalled_reply(self, thread, input_user_message, context, state):
         state.context.seat_number = "15A"
         async for update in self._publish(thread.id, state, []):
             yield update
@@ -452,7 +450,7 @@ def test_timed_out_turn_is_rolled_back_before_browser_refresh(monkeypatch):
         assert "15A" in seats
         assert seats[-1] is None
 
-    monkeypatch.setattr(AirlineServer, "respond", stalled_reply)
+    monkeypatch.setattr(AirlineServer, "_run_turn", stalled_reply)
     monkeypatch.setattr(main, "RUN_SECONDS", 0.2)
     asyncio.run(exercise())
 

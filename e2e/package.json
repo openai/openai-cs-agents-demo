@@ -1,0 +1,11 @@
+{
+  "name": "airline-browser-tests",
+  "private": true,
+  "scripts": {
+    "test": "playwright test",
+    "test:live": "playwright test --config=playwright.live.config.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0"
+  }
+}

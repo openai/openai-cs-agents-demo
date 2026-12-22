@@ -2,7 +2,7 @@
 
 import asyncio
 
-from agents import Handoff, set_tracing_disabled
+from agents import Handoff, set_trace_provider, set_tracing_disabled
 from agents.testing import (
     ModelCall,
     ModelStep,
@@ -10,6 +10,7 @@ from agents.testing import (
     assistant_message,
     function_call,
 )
+from agents.tracing.provider import DefaultTraceProvider
 
 from airline.agents import (
     flight_information_agent,
@@ -21,6 +22,8 @@ from main import app
 
 __all__ = ["app"]
 
+# Keep the offline runner from initializing an HTTP exporter and proxy clients.
+set_trace_provider(DefaultTraceProvider())
 set_tracing_disabled(True)
 
 

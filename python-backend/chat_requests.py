@@ -52,7 +52,7 @@ async def read_operation(request: Request) -> tuple[Operation, str]:
         operation = _adapter.validate_python(data, strict=True)
         if data["params"].keys() - type(operation.params).model_fields.keys():
             raise ValueError("Invalid operation parameters")
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         raise HTTPException(400, "Invalid or unsupported ChatKit request") from None
 
     if isinstance(operation, (ThreadsCreateReq, ThreadsAddUserMessageReq)):

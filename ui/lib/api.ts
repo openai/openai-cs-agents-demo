@@ -1,34 +1,58 @@
+import type { Agent, AgentEvent, GuardrailCheck } from "./types";
+
 export const sessionFetch: typeof fetch = (input, init) =>
   fetch(input, { ...init, credentials: "same-origin", cache: "no-store" });
 
-// Fetch ChatKit thread state for the Agent panel
-export async function fetchThreadState(threadId: string) {
-  try {
-    const res = await sessionFetch(`/chatkit/state?thread_id=${encodeURIComponent(threadId)}`);
-    if (!res.ok) throw new Error(`State API error: ${res.status}`);
-    return res.json();
-  } catch (err) {
-    console.error("Error fetching thread state:", err);
-    return null;
-  }
+export interface ThreadState {
+  thread_id: string;
+  current_agent: string;
+  agents: Agent[];
+  context: Record<string, unknown>;
+  events: AgentEvent[];
+  guardrails: GuardrailCheck[];
 }
 
-// React Strict Mode can start two requests before either cookie is set.
-let bootstrap: ReturnType<typeof requestBootstrap> | undefined;
+async function fetchSnapshot(path: string, signal?: AbortSignal): Promise<ThreadState> {
+  const response = await sessionFetch(path, { signal });
+  if (!response.ok) throw new Error("Could not load conversation state");
+  const data = await response.json();
+  if (
+    typeof data?.thread_id !== "string" ||
+    !data.thread_id ||
+    !Array.isArray(data.agents) ||
+    !Array.isArray(data.events) ||
+    !Array.isArray(data.guardrails)
+  ) {
+    throw new Error("Invalid conversation state");
+  }
+  return {
+    ...data,
+    events: data.events.map((event: AgentEvent) => ({
+      ...event,
+      timestamp: new Date(event.timestamp),
+    })),
+    guardrails: data.guardrails.map((check: GuardrailCheck) => ({
+      ...check,
+      timestamp: new Date(check.timestamp),
+    })),
+  };
+}
+
+export async function fetchThreadState(threadId: string, signal: AbortSignal) {
+  const state = await fetchSnapshot(
+    `/chatkit/state?thread_id=${encodeURIComponent(threadId)}`,
+    signal
+  );
+  if (state.thread_id !== threadId) throw new Error("Conversation changed");
+  return state;
+}
+
+// Strict Mode can mount twice while the first bootstrap is still creating a thread.
+let pendingBootstrap: Promise<ThreadState> | undefined;
 
 export function fetchBootstrapState() {
-  return (bootstrap ??= requestBootstrap().finally(() => {
-    bootstrap = undefined;
-  }));
-}
-
-async function requestBootstrap() {
-  try {
-    const res = await sessionFetch(`/chatkit/bootstrap`);
-    if (!res.ok) throw new Error(`Bootstrap API error: ${res.status}`);
-    return res.json();
-  } catch (err) {
-    console.error("Error bootstrapping state:", err);
-    return null;
-  }
+  pendingBootstrap ??= fetchSnapshot("/chatkit/bootstrap").finally(() => {
+    pendingBootstrap = undefined;
+  });
+  return pendingBootstrap;
 }

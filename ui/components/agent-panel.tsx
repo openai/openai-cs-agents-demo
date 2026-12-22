@@ -13,6 +13,7 @@ interface AgentPanelProps {
   events: AgentEvent[];
   guardrails: GuardrailCheck[];
   context: Record<string, any>;
+  onRetry?: () => void;
 }
 
 export function AgentPanel({
@@ -21,6 +22,7 @@ export function AgentPanel({
   events,
   guardrails,
   context,
+  onRetry,
 }: AgentPanelProps) {
   const activeAgent = agents.find((a) => a.name === currentAgent);
   const runnerEvents = events.filter(
@@ -40,6 +42,12 @@ export function AgentPanel({
       </div>
 
       <div className="flex-1 overflow-y-auto p-6 bg-gray-50/50">
+        {onRetry && (
+          <div role="alert" className="mb-3 text-sm text-red-800">
+            Couldn’t refresh the agent view. Details may be out of date.{" "}
+            <button className="underline" onClick={onRetry}>Retry</button>
+          </div>
+        )}
         <AgentsList agents={agents} currentAgent={currentAgent} />
         <ConversationContext context={context} />
         <Guardrails

@@ -6,7 +6,7 @@ import os
 import secrets
 import time
 from collections import deque
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterable
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
@@ -22,6 +22,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import ClientDisconnect
+from starlette.types import Message, Send
 
 from airline.agents import (
     booking_cancellation_agent,
@@ -53,6 +54,7 @@ MAX_RUNS_PER_MINUTE = 30
 UI_PORT = int(os.environ.get("DEMO_UI_PORT", "3000"))
 UI_HOSTS = {f"{host}:{UI_PORT}" for host in ("localhost", "127.0.0.1", "[::1]")}
 UPLOAD_SECONDS = 10
+RUN_SECONDS = 180
 NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -183,14 +185,58 @@ async def process_operation(
         session.running = True
 
     # A request-scoped yield dependency keeps the slot until the stream closes.
+    context: dict[str, Any] = {}
     try:
-        result = await server.process(payload, {})
+        result = await server.process(payload, context)
         if isinstance(operation, ThreadsDeleteReq):
             server.forget_thread(operation.params.thread_id)
         yield result
     finally:
         if streaming:
-            session.running = False
+            # A broken send can suspend the SDK generator at a yield. Stop the
+            # background run before a new request can acquire the same session.
+            try:
+                stream = context.pop("agent_stream", None)
+                if stream is not None:
+                    await stream.aclose()
+            finally:
+                session.running = False
+
+
+class SessionStream(StreamingResponse):
+    """Bound the entire send, including waits for the client and buffered chunks."""
+
+    def __init__(self, source: AsyncIterable[str | bytes], deadline: float):
+        self.deadline = deadline
+        # Prevent the Next proxy from buffering the stream past the session deadline.
+        super().__init__(
+            source,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store, no-transform"},
+        )
+
+    async def stream_response(self, send: Send) -> None:
+        sending = False
+
+        async def send_if_current(message: Message) -> None:
+            nonlocal sending
+            if message.get("body") and time.monotonic() >= self.deadline:
+                raise TimeoutError
+            sending = True
+            await send(message)
+            sending = False
+            if message["type"] == "http.response.start" and time.monotonic() >= self.deadline:
+                raise TimeoutError
+
+        try:
+            async with asyncio.timeout(self.deadline - time.monotonic()):
+                await super().stream_response(send_if_current)
+        except TimeoutError:
+            if sending:
+                raise ClientDisconnect from None
+            # A stalled transport must not retain its session on the closing write.
+            async with asyncio.timeout(1):
+                await send({"type": "http.response.body", "body": b""})
 
 
 @app.post("/chatkit")
@@ -199,16 +245,7 @@ async def chatkit_endpoint(
     session: SessionDep,
 ) -> Response:
     if isinstance(result, StreamingResult):
-
-        async def events():
-            try:
-                async with asyncio.timeout(min(180, session.expires - time.monotonic())):
-                    async for chunk in result:
-                        yield chunk
-            except TimeoutError:
-                return
-
-        return StreamingResponse(events(), media_type="text/event-stream", headers=NO_STORE)
+        return SessionStream(result, min(session.expires, time.monotonic() + RUN_SECONDS))
     return Response(content=result.json, media_type="application/json", headers=NO_STORE)
 
 
@@ -218,29 +255,35 @@ async def chatkit_state(thread_id: str, session: SessionDep, response: Response)
     return await session.server.snapshot(thread_id, {})
 
 
-@app.get("/chatkit/state/stream")
-async def chatkit_state_stream(thread_id: str, session: SessionDep):
+async def subscribe(thread_id: str, session: SessionDep) -> AsyncGenerator[asyncio.Queue, None]:
+    # A disconnect during the response headers never starts the body iterator.
+    # Tie the reservation to the request so it is released even in that case.
     server = session.server
-    initial = await server.snapshot(thread_id, {})
+    await server.store.load_thread(thread_id, {})
     if session.listeners >= MAX_LISTENERS:
         raise HTTPException(429, "Too many state streams")
     queue = server.register_listener(thread_id)
     session.listeners += 1
+    try:
+        yield queue
+    finally:
+        server.unregister_listener(thread_id, queue)
+        session.listeners -= 1
+
+
+@app.get("/chatkit/state/stream")
+async def chatkit_state_stream(
+    thread_id: str, session: SessionDep, queue: Annotated[asyncio.Queue, Depends(subscribe)]
+):
+    initial = await session.server.snapshot(thread_id, {})
 
     async def event_generator():
-        try:
-            async with asyncio.timeout(session.expires - time.monotonic()):
-                yield f"data: {json.dumps(initial, default=str)}\n\n"
-                while True:
-                    data = await queue.get()
-                    yield f"data: {data}\n\n"
-        except TimeoutError:
-            return
-        finally:
-            server.unregister_listener(thread_id, queue)
-            session.listeners -= 1
+        yield f"data: {json.dumps(initial, default=str)}\n\n"
+        while True:
+            data = await queue.get()
+            yield f"data: {data}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream", headers=NO_STORE)
+    return SessionStream(event_generator(), session.expires)
 
 
 @app.get("/health")

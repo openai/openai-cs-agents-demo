@@ -4,10 +4,11 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 from agents import (
@@ -17,6 +18,7 @@ from agents import (
     ItemHelpers,
     MessageOutputItem,
     Runner,
+    RunResultStreaming,
     ToolCallItem,
     ToolCallOutputItem,
 )
@@ -155,6 +157,54 @@ class ConversationState:
     current_agent_name: str = triage_agent.name
     events: list[AgentEvent] = field(default_factory=list)
     guardrails: list[GuardrailCheck] = field(default_factory=list)
+
+
+async def _agent_events(
+    context: AirlineAgentChatContext, result: RunResultStreaming
+) -> AsyncGenerator[ThreadStreamEvent]:
+    """Let ChatKit finish consuming the SDK stream even when the client disconnects."""
+    events: asyncio.Queue[ThreadStreamEvent | None] = asyncio.Queue(maxsize=1)
+    stopping = False
+
+    # ChatKit 1.6 merges two async iterators, but if the SDK raises out of
+    # stream_events it leaves the context reader running. Finish both readers
+    # normally, then propagate the original error to respond for UI cleanup.
+    failure: Exception | None = None
+
+    async def stream_events():
+        nonlocal failure
+        try:
+            async for item in result.stream_events():
+                yield item
+        except Exception as exc:  # noqa: BLE001 - re-raised after the converter drains
+            failure = exc
+
+    async def forward() -> None:
+        source = cast(RunResultStreaming, SimpleNamespace(stream_events=stream_events))
+        try:
+            async for event in stream_agent_response(context, source):
+                if not stopping:
+                    await events.put(event)
+        except BaseException:
+            result.cancel()
+            raise
+        finally:
+            if not stopping:
+                await events.put(None)
+
+    task = asyncio.create_task(forward())
+    try:
+        while (event := await events.get()) is not None:
+            yield event
+    finally:
+        stopping = True
+        if not task.done():
+            result.cancel()
+            if not events.empty():
+                events.get_nowait()  # release a blocked producer
+        await asyncio.shield(task)
+    if failure is not None:
+        raise failure
 
 
 class AirlineServer(ChatKitServer[dict[str, Any]]):
@@ -329,7 +379,9 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         # Only the starting agent runs input checks. A handoff can change current_agent.
         required_checks = result.current_agent.input_guardrails
         try:
-            async for event in stream_agent_response(chat_context, result):
+            stream = _agent_events(chat_context, result)
+            context["agent_stream"] = stream
+            async for event in stream:
                 if (
                     isinstance(event, ProgressUpdateEvent)
                     or getattr(event, "type", "") == "progress_update_event"

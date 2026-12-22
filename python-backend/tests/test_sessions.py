@@ -164,6 +164,7 @@ def test_chat_stream_limits_and_cleanup(client, monkeypatch):
     session.running = False
     response = chat(client, "threads.add_user_message", **params)
     assert response.status_code == 200 and "Synthetic test" in response.text
+    assert "no-transform" in response.headers["cache-control"]
     assert not session.running
     assert chat(client, "threads.add_user_message", **params).status_code == 429
     assert "thread.created" in chat(client, "threads.create", input=MESSAGE).text
@@ -178,16 +179,25 @@ def test_state_stream_expires_and_releases_bounded_listener(monkeypatch):
             await server.store.load_thread_items("missing", None, 20, "asc", {})
         assert not server.store.thread_ids
         thread = await server.ensure_thread(None, {})
-        response = await main.chatkit_state_stream(thread.id, session)
+        subscription = main.subscribe(thread.id, session)
+        queue = await anext(subscription)
         with pytest.raises(main.HTTPException) as error:
-            await main.chatkit_state_stream(thread.id, session)
+            await anext(main.subscribe(thread.id, session))
         assert error.value.status_code == 429
         await server._broadcast_state(thread, {})
         await server._broadcast_state(thread, {})
-        assert server._listeners[thread.id][0].qsize() == 1
+        assert queue.qsize() == 1
         session.expires = time.monotonic()
-        async for event in response.body_iterator:
-            assert isinstance(event, str) and event.endswith("\n\n")
+        response = await main.chatkit_state_stream(thread.id, session, queue)
+        assert "no-transform" in response.headers["cache-control"]
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        await response.stream_response(send)
+        assert not any(event.get("body") for event in sent)
+        await subscription.aclose()
         assert session.listeners == 0
         assert not server.has_listeners(thread.id)
 
@@ -316,4 +326,126 @@ def test_thread_cap_includes_pending_chatkit_create(client, monkeypatch):
 
     monkeypatch.setattr(main, "MAX_THREADS", 2)
     client.get(BOOTSTRAP)
+    asyncio.run(exercise())
+
+
+async def stream_request(session, thread_id, send, *, post=False):
+    # ASGI 2.4 signals disconnect with an OSError on send. Exercise the actual
+    # response and dependency cleanup, including failures before the first byte.
+    main._sessions["synthetic"] = session
+    scope = {
+        "type": "http",
+        "asgi": {"spec_version": "2.4"},
+        "http_version": "1.1",
+        "scheme": "http",
+        "method": "POST" if post else "GET",
+        "path": "/chatkit" if post else "/chatkit/state/stream",
+        "query_string": f"thread_id={thread_id}".encode(),
+        "headers": [
+            (b"host", b"127.0.0.1:8103"),
+            (b"cookie", b"airline_demo=synthetic"),
+            (b"content-type", b"application/json"),
+        ],
+    }
+
+    async def receive():
+        payload = {
+            "type": "threads.add_user_message",
+            "params": {"thread_id": thread_id, "input": MESSAGE},
+        }
+        return {"type": "http.request", "body": json.dumps(payload).encode()}
+
+    await asyncio.wait_for(main.app(scope, receive, send), timeout=2)
+
+
+@pytest.mark.parametrize("part", ["start", "body"])
+def test_interrupted_state_stream_releases_reservation(monkeypatch, part):
+    async def exercise():
+        session = main.Session(time.monotonic() + 60)
+        thread = await session.server.ensure_thread(None, {})
+
+        async def fail(message):
+            if message["type"] == f"http.response.{part}":
+                if part == "body":
+                    assert message["body"].endswith(b"\n\n")
+                raise BrokenPipeError
+
+        with pytest.raises(main.ClientDisconnect):
+            await stream_request(session, thread.id, fail)
+        assert not session.server.has_listeners(thread.id)
+        assert not session.listeners
+
+    monkeypatch.setattr(main, "_sessions", {})
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("stop", ["timeout", "disconnect", "broken_write", "stalled_write"])
+def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
+    from agents import Runner
+    from chatkit.types import ClientEffectEvent
+
+    async def exercise():
+        session = main.Session(time.monotonic() + 60)
+        thread = await session.server.ensure_thread(None, {})
+        started = asyncio.Event()
+        release = asyncio.Event()
+        stopped = asyncio.Event()
+
+        class SyntheticRun:
+            new_items = ()
+            is_complete = False
+
+            def __init__(self, agent, inputs, context):
+                async def work():
+                    await release.wait()
+                    context.state.seat_number = "1B"
+
+                self.current_agent = agent
+                self.worker = asyncio.create_task(work())
+                self.context = context
+
+            async def stream_events(self):
+                started.set()
+                if stop in ("broken_write", "stalled_write"):
+                    await self.context.stream(ClientEffectEvent(name="write_probe", data={}))
+                await stopped.wait()
+                if False:
+                    yield
+
+            def cancel(self):
+                assert session.running
+                self.worker.cancel()
+                self.is_complete = True
+                stopped.set()
+
+        monkeypatch.setattr(Runner, "run_streamed", SyntheticRun)
+
+        async def send(message):
+            if b"write_probe" in message.get("body", b""):
+                if stop == "stalled_write":
+                    await asyncio.Event().wait()
+                raise BrokenPipeError
+
+        if stop in ("timeout", "stalled_write"):
+            monkeypatch.setattr(main, "RUN_SECONDS", 0.05)
+        task = asyncio.create_task(stream_request(session, thread.id, send, post=True))
+        await asyncio.wait_for(started.wait(), 1)
+        if stop == "disconnect":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif stop in ("broken_write", "stalled_write"):
+            with pytest.raises(main.ClientDisconnect):
+                await task
+        else:
+            await task
+        release.set()
+        await asyncio.sleep(0)
+        assert stopped.is_set()
+        assert not session.running
+        assert (await session.server.snapshot(thread.id, {}))["context"]["seat_number"] is None
+        assert not (asyncio.all_tasks() - {asyncio.current_task()})
+
+    monkeypatch.setattr(main, "_sessions", {})
+    monkeypatch.setattr(main, "_run_times", deque())
     asyncio.run(exercise())

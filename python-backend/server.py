@@ -57,6 +57,7 @@ from airline.context import (
     create_initial_context,
     public_context,
 )
+from airline.seats import seat_code
 from memory_store import MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -501,6 +502,16 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
             )
         elif error:
             yield error
+        elif (
+            chat_context.seat_map
+            and chat_context.seat_map.data["confirmation_number"]
+            == state.context.confirmation_number
+            and chat_context.seat_map.data["flight_number"] == state.context.flight_number
+            and chat_context.seat_map.data["selected"]
+            == (seat_code(state.context.seat_number) if state.context.seat_number else None)
+        ):
+            # Only open the map after the run succeeds on the requested booking.
+            yield chat_context.seat_map
 
     def _message(
         self, thread: ThreadMetadata, context: dict[str, Any], text: str, item_id: str | None = None

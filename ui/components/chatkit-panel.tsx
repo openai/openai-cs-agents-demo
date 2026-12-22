@@ -3,7 +3,8 @@
 import { ChatKit, useChatKit } from "@openai/chatkit-react";
 import { sessionFetch } from "@/lib/api";
 import Script from "next/script";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { SeatMap, isSeatMap, type SeatMapData } from "./seat-map";
 
 type ChatKitPanelProps = {
   initialThreadId: string;
@@ -40,6 +41,9 @@ export function ChatKitPanel({
   const [showWelcome, setShowWelcome] = useState(true);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState(false);
+  const activeThread = useRef<string | null>(initialThreadId);
+  const pendingMap = useRef<SeatMapData | null>(null);
+  const [seatMap, setSeatMap] = useState<SeatMapData | null>(null);
 
   useEffect(() => {
     if (ready) return;
@@ -81,18 +85,36 @@ export function ChatKitPanel({
     },
     onThreadChange: ({ threadId }) => {
       if (threadId !== initialThreadId) setShowWelcome(false);
+      activeThread.current = threadId;
+      pendingMap.current = null;
+      setSeatMap(null);
       onThreadChange(threadId);
     },
     onResponseStart: () => {
+      pendingMap.current = null;
+      setSeatMap(null);
       setShowWelcome(false);
       setError(false);
     },
-    onResponseEnd,
+    onResponseEnd: () => {
+      setSeatMap(pendingMap.current);
+      pendingMap.current = null;
+      onResponseEnd();
+    },
     onError: () => {
+      pendingMap.current = null;
+      setSeatMap(null);
       setError(true);
       onResponseEnd();
     },
     onEffect: ({ name, data }) => {
+      if (
+        name === "display_seat_map" &&
+        isSeatMap(data) &&
+        data.thread_id === activeThread.current
+      ) {
+        pendingMap.current = data;
+      }
       if (
         (name === "runner_bind_thread" || name === "runner_state_update") &&
         typeof data?.thread_id === "string"
@@ -109,6 +131,18 @@ export function ChatKitPanel({
           Customer View
         </h2>
       </div>
+      {seatMap && (
+        <SeatMap
+          map={seatMap}
+          onDismiss={() => setSeatMap(null)}
+          onSelect={(seat) => {
+            setSeatMap(null);
+            if (seatMap.thread_id !== activeThread.current) return;
+            const text = `Please move me to seat ${seat} on flight ${seatMap.flight_number} for confirmation ${seatMap.confirmation_number}.`;
+            chatkit.sendUserMessage({ text }).catch(() => setError(true));
+          }}
+        />
+      )}
       <Script
         src="https://cdn.platform.openai.com/deployments/chatkit/chatkit.js"
         onError={() => setError(true)}

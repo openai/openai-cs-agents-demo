@@ -7,7 +7,7 @@ from copy import deepcopy
 
 from agents import FunctionTool, RunContextWrapper, function_tool
 from agents.tool_context import ToolContext
-from chatkit.types import ProgressUpdateEvent
+from chatkit.types import ClientEffectEvent, ProgressUpdateEvent
 
 from .context import AirlineAgentChatContext
 from .demo_data import (
@@ -16,7 +16,7 @@ from .demo_data import (
     get_itinerary_for_flight,
     select_booking,
 )
-from .seats import OCCUPIED, SEATS, seat_code, seating_faq
+from .seats import CABINS, EXIT_ROWS, OCCUPIED, SEATS, seat_code, seating_faq
 
 
 @function_tool(
@@ -390,10 +390,31 @@ async def issue_compensation(
     name_override="display_seat_map",
     description_override="Display an interactive seat map to the customer so they can choose a new seat.",
 )
-async def display_seat_map(context: RunContextWrapper[AirlineAgentChatContext]) -> str:
-    """Trigger the UI to show an interactive seat map to the customer."""
-    # The returned string will be interpreted by the UI to open the seat selector.
-    return "DISPLAY_SEAT_MAP"
+async def display_seat_map(
+    context: ToolContext[AirlineAgentChatContext],
+    confirmation_number: str,
+    flight_number: str | None = None,
+) -> str:
+    """Open the map for a validated booking. A selection is a separate user request."""
+    chat = context.context
+    chat.seat_map = None
+    error = _select_tool_booking(context, display_seat_map, confirmation_number, flight_number)
+    if error:
+        return error
+    state = chat.state
+    chat.seat_map = ClientEffectEvent(
+        name="display_seat_map",
+        data={
+            "thread_id": chat.thread.id,
+            "confirmation_number": state.confirmation_number,
+            "flight_number": state.flight_number,
+            "selected": seat_code(state.seat_number) if state.seat_number else None,
+            "cabins": CABINS,
+            "occupied": sorted(OCCUPIED),
+            "exit_rows": EXIT_ROWS,
+        },
+    )
+    return f"Seat map ready for {state.flight_number}. Ask the customer to select a seat. No change was made."
 
 
 @function_tool

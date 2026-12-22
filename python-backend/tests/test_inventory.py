@@ -9,7 +9,13 @@ from airline.agents import faq_agent, flight_information_agent
 from airline.context import AirlineAgentChatContext, create_initial_context
 from airline.demo_data import MOCK_ITINERARIES
 from airline.seats import OCCUPIED, SEATS, seat_code
-from airline.tools import faq_lookup_tool, flight_status_tool, update_seat
+from airline.tools import (
+    book_new_flight,
+    display_seat_map,
+    faq_lookup_tool,
+    flight_status_tool,
+    update_seat,
+)
 from memory_store import MemoryStore
 
 
@@ -61,3 +67,54 @@ class InventoryTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.chat.state, create_initial_context())
         known = await self.invoke(flight_status_tool, flight_number=" flt-123 ")
         self.assertIn("Gate: A10", known)
+
+    async def test_map_matches_the_active_booking_and_real_seat_tool(self):
+        result = await self.invoke(
+            display_seat_map, confirmation_number="ll0ez6", flight_number="flt-123"
+        )
+        self.assertIn("No change", result)
+        effect = self.chat.seat_map
+        assert effect is not None
+        self.assertEqual(effect.name, "display_seat_map")
+        data = effect.data
+        self.assertEqual(data["thread_id"], self.chat.thread.id)
+        self.assertEqual(data["selected"], "23A")
+        self.assertEqual(set(data["occupied"]), OCCUPIED)
+        self.assertEqual(data["exit_rows"], [4, 16])
+        seats = {
+            f"{row}{letter}"
+            for cabin in data["cabins"]
+            for row in cabin["rows"]
+            for letter in cabin["letters"]
+        }
+        self.assertEqual(seats, SEATS)
+        change = await self.invoke(
+            update_seat,
+            confirmation_number=data["confirmation_number"],
+            flight_number=data["flight_number"],
+            new_seat="15A",
+        )
+        self.assertIn("Changed seat from 23A to 15A", change)
+        self.assertEqual(self.chat.state.seat_number, "15A")
+
+    async def test_no_map_for_invalid_or_unbooked_flight(self):
+        for confirmation, flight in [
+            ("UNKNOWN", "FLT-123"),
+            ("LL0EZ6", "PA441"),
+            ("IR-D204", "NY950"),
+        ]:
+            with self.subTest(confirmation=confirmation, flight=flight):
+                result = await self.invoke(
+                    display_seat_map, confirmation_number=confirmation, flight_number=flight
+                )
+                self.assertIn("No change", result)
+                self.assertIsNone(self.chat.seat_map)
+                self.assertEqual(self.chat.state, create_initial_context())
+
+    async def test_rebooked_map_marks_the_actual_seat_code(self):
+        await self.invoke(book_new_flight, flight_number="NY950")
+        await self.invoke(display_seat_map, confirmation_number="IR-D204", flight_number="NY950")
+        effect = self.chat.seat_map
+        assert effect is not None
+        self.assertEqual(effect.data["selected"], "2A")
+        self.assertNotIn("2A", effect.data["occupied"])

@@ -1,140 +1,117 @@
 "use client";
 
-import React from "react";
-import { Card, CardContent } from "@/components/ui/card";
+import { useEffect, useRef } from "react";
 
-interface SeatMapProps {
-    onSeatSelect: (seatNumber: string) => void;
-    selectedSeat?: string;
-}
-
-// Define seat layout for a typical narrow-body aircraft
-const SEAT_LAYOUT = {
-    business: { rows: [1, 2, 3, 4], seatsPerRow: ['A', 'B', 'C', 'D'] },
-    economyPlus: { rows: [5, 6, 7, 8], seatsPerRow: ['A', 'B', 'C', 'D', 'E', 'F'] },
-    economy: {
-        rows: Array.from({ length: 16 }, (_, i) => i + 9), // rows 9-24
-        seatsPerRow: ['A', 'B', 'C', 'D', 'E', 'F']
-    }
+export type SeatMapData = {
+  thread_id: string;
+  confirmation_number: string;
+  flight_number: string;
+  selected: string | null;
+  cabins: { name: string; rows: number[]; letters: string }[];
+  occupied: string[];
+  exit_rows: number[];
 };
 
-const OCCUPIED_SEATS = new Set([
-    '1A', '2B', '3C', '5A', '5F', '7B', '7E', '9A', '9F', '10C', '10D',
-    '12A', '12F', '14B', '14E', '16A', '16F', '18C', '18D', '20A', '20F',
-    '22B', '22E', '24A', '24F'
-]);
+export function isSeatMap(data?: Record<string, unknown>): data is SeatMapData {
+  return (
+    typeof data?.thread_id === "string" &&
+    typeof data.confirmation_number === "string" &&
+    typeof data.flight_number === "string" &&
+    (typeof data.selected === "string" || data.selected === null) &&
+    Array.isArray(data.occupied) &&
+    Array.isArray(data.exit_rows) &&
+    Array.isArray(data.cabins) &&
+    data.cabins.every(
+      (cabin) =>
+        typeof cabin?.name === "string" &&
+        typeof cabin.letters === "string" &&
+        Array.isArray(cabin.rows) &&
+        cabin.rows.every(Number.isInteger)
+    )
+  );
+}
 
-const EXIT_ROWS = new Set([4, 16]);
+interface SeatMapProps {
+  map: SeatMapData;
+  onSelect: (seat: string) => void;
+  onDismiss: () => void;
+}
 
-export function SeatMap({ onSeatSelect, selectedSeat }: SeatMapProps) {
-    const getSeatStatus = (seatNumber: string) => {
-        if (OCCUPIED_SEATS.has(seatNumber)) return 'occupied';
-        if (selectedSeat === seatNumber) return 'selected';
-        return 'available';
-    };
+export function SeatMap({ map, onSelect, onDismiss }: SeatMapProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const el = dialog.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
 
-    const getSeatColor = (status: string, isExit: boolean) => {
-        // Available = emerald, Occupied = gray, Exit Row = yellow (pastel)
-        switch (status) {
-            case 'occupied':
-                return 'bg-gray-300 text-gray-500 cursor-not-allowed';
-            case 'selected':
-                return 'bg-emerald-600 text-white cursor-pointer hover:bg-emerald-700';
-            case 'available':
-                return isExit
-                    ? 'bg-yellow-100 hover:bg-yellow-200 cursor-pointer border-yellow-300'
-                    : 'bg-emerald-100 hover:bg-emerald-200 cursor-pointer border-emerald-300';
-            default:
-                return 'bg-emerald-100';
-        }
-    };
-
-    const renderSeatSection = (title: string, config: typeof SEAT_LAYOUT.business, className: string) => (
-        <div className={`mb-6 ${className}`}>
-            <h4 className="text-sm font-semibold mb-2 text-center">{title}</h4>
-            <div className="space-y-1">
-                {config.rows.map(row => {
-                    const isExitRow = EXIT_ROWS.has(row);
+  return (
+    <dialog
+      ref={dialog}
+      onCancel={onDismiss}
+      aria-labelledby="seat-map-title"
+      className="m-auto w-full max-w-sm rounded-xl shadow-xl backdrop:bg-black/40"
+    >
+      <div className="flex max-h-[85vh] flex-col">
+        <header className="border-b p-4">
+          <div className="flex items-center justify-between">
+            <h3 id="seat-map-title" className="font-semibold">
+              Choose a seat on {map.flight_number}
+            </h3>
+            <button className="text-sm text-blue-700 underline" onClick={onDismiss}>
+              Close
+            </button>
+          </div>
+          <p className="my-2 text-sm text-gray-700">
+            Confirmation {map.confirmation_number}.{" "}
+            {map.selected && `Current seat ${map.selected}. `}
+            Choose an available seat to request a change.
+          </p>
+          <div className="flex gap-3 text-xs">
+            <span className="rounded bg-emerald-100 px-2 py-1">Available</span>
+            <span className="rounded bg-gray-200 px-2 py-1">Occupied</span>
+            <span className="rounded bg-yellow-100 px-2 py-1">Exit row</span>
+          </div>
+        </header>
+        <div className="overflow-auto px-3 pb-4">
+          {map.cabins.map(({ name, rows, letters }) => (
+            <section key={name}>
+              <h4 className="mb-2 mt-4 text-center text-sm font-semibold">{name}</h4>
+              {rows.map((row) => (
+                <div key={row} className="mb-1 flex items-center justify-center gap-1">
+                  <span className="w-6 text-sm text-gray-600">{row}</span>
+                  {Array.from(letters, (letter, index) => {
+                    const seat = `${row}${letter}`;
+                    const current = map.selected === seat;
+                    const occupied = map.occupied.includes(seat);
+                    const exit = map.exit_rows.includes(row);
+                    const color = current
+                      ? "bg-blue-700 text-white"
+                      : occupied
+                        ? "bg-gray-200 text-gray-500"
+                        : exit
+                          ? "bg-yellow-100 hover:bg-yellow-200"
+                          : "bg-emerald-100 hover:bg-emerald-200";
                     return (
-                        <div key={row} className="flex items-center justify-center gap-1">
-                            <span className="w-6 text-xs text-gray-500 text-right mr-2">{row}</span>
-                            <div className="flex gap-1">
-                                {config.seatsPerRow.slice(0, Math.ceil(config.seatsPerRow.length / 2)).map(letter => {
-                                    const seatNumber = `${row}${letter}`;
-                                    const status = getSeatStatus(seatNumber);
-                                    return (
-                                        <button
-                                            key={seatNumber}
-                                            className={`w-8 h-8 text-xs font-medium border rounded ${getSeatColor(status, isExitRow)} transition-colors`}
-                                            onClick={() => status === 'available' && onSeatSelect(seatNumber)}
-                                            disabled={status === 'occupied'}
-                                            title={`Seat ${seatNumber}${isExitRow ? ' (Exit Row)' : ''}${status === 'occupied' ? ' - Occupied' : ''}`}
-                                        >
-                                            {letter}
-                                        </button>
-                                    );
-                                })}
-                            </div>
-                            <div className="w-4" /> {/* Aisle */}
-                            <div className="flex gap-1">
-                                {config.seatsPerRow.slice(Math.ceil(config.seatsPerRow.length / 2)).map(letter => {
-                                    const seatNumber = `${row}${letter}`;
-                                    const status = getSeatStatus(seatNumber);
-                                    return (
-                                        <button
-                                            key={seatNumber}
-                                            className={`w-8 h-8 text-xs font-medium border rounded ${getSeatColor(status, isExitRow)} transition-colors`}
-                                            onClick={() => status === 'available' && onSeatSelect(seatNumber)}
-                                            disabled={status === 'occupied'}
-                                            title={`Seat ${seatNumber}${isExitRow ? ' (Exit Row)' : ''}${status === 'occupied' ? ' - Occupied' : ''}`}
-                                        >
-                                            {letter}
-                                        </button>
-                                    );
-                                })}
-                            </div>
-                        </div>
+                      <button
+                        key={seat}
+                        disabled={occupied || current}
+                        aria-label={`Seat ${seat}`}
+                        aria-current={current}
+                        aria-description={occupied ? "Occupied" : exit ? "Exit row" : undefined}
+                        onClick={() => onSelect(seat)}
+                        className={`h-9 w-9 rounded text-sm font-medium disabled:cursor-not-allowed ${color} ${index === letters.length / 2 ? "ml-4" : ""}`}
+                      >
+                        {letter}
+                      </button>
                     );
-                })}
-            </div>
+                  })}
+                </div>
+              ))}
+            </section>
+          ))}
         </div>
-    );
-
-    return (
-        <Card className="w-full max-w-md mx-auto my-4 bg-blue-50">
-            <CardContent className="p-4">
-                <div className="text-center mb-4">
-                    <h3 className="font-semibold text-lg mb-2">Select Your Seat</h3>
-                    <div className="flex justify-center gap-4 text-xs">
-                        <div className="flex items-center gap-1">
-                            <div className="w-3 h-3 bg-emerald-100 border border-emerald-300 rounded"></div>
-                            <span>Available</span>
-                        </div>
-                        <div className="flex items-center gap-1">
-                            <div className="w-3 h-3 bg-gray-300 rounded"></div>
-                            <span>Occupied</span>
-                        </div>
-                        <div className="flex items-center gap-1">
-                            <div className="w-3 h-3 bg-yellow-100 border border-yellow-300 rounded"></div>
-                            <span>Exit Row</span>
-                        </div>
-                    </div>
-                </div>
-
-                <div className="space-y-4">
-                    {renderSeatSection("Business Class", SEAT_LAYOUT.business, "border-b pb-4")}
-                    {renderSeatSection("Economy Plus", SEAT_LAYOUT.economyPlus, "border-b pb-4")}
-                    {renderSeatSection("Economy", SEAT_LAYOUT.economy, "")}
-                </div>
-
-                {selectedSeat && (
-                    <div className="mt-4 p-3 bg-blue-50 rounded-lg text-center">
-                        <p className="text-sm font-medium text-blue-800">
-                            Selected: Seat {selectedSeat}
-                        </p>
-                    </div>
-                )}
-            </CardContent>
-        </Card>
-    );
-} 
+      </div>
+    </dialog>
+  );
+}

@@ -18,7 +18,7 @@ export function PanelSection({ title, icon, children }: PanelSectionProps) {
         onClick={() => setShow(!show)}
       >
         <div className="flex items-center">
-          <span className="bg-blue-600 bg-opacity-10 p-1.5 rounded-md mr-2 shadow-sm">
+          <span className="bg-blue-600/10 p-1.5 rounded-md mr-2 shadow-sm">
             {icon}
           </span>
           <span>{title}</span>

@@ -3,35 +3,41 @@ import type { Agent, AgentEvent, GuardrailCheck } from "./types";
 export const sessionFetch: typeof fetch = (input, init) =>
   fetch(input, { ...init, credentials: "same-origin", cache: "no-store" });
 
-export interface ThreadState {
+export interface ThreadState<Timestamp = Date> {
   thread_id: string;
   current_agent: string;
   agents: Agent[];
   context: Record<string, unknown>;
-  events: AgentEvent[];
-  guardrails: GuardrailCheck[];
+  events: AgentEvent<Timestamp>[];
+  guardrails: GuardrailCheck<Timestamp>[];
 }
 
-export function parseSnapshot(data: ThreadState): ThreadState {
-  if (
-    typeof data?.thread_id !== "string" ||
-    !data.thread_id ||
-    typeof data.current_agent !== "string" ||
-    !data.context ||
-    typeof data.context !== "object" ||
-    !Array.isArray(data.agents) ||
-    !Array.isArray(data.events) ||
-    !Array.isArray(data.guardrails)
-  ) {
+function isSnapshot(data: unknown): data is ThreadState<number> {
+  if (!data || typeof data !== "object") return false;
+  const fields = data as Record<string, unknown>;
+  return (
+    typeof fields.thread_id === "string" &&
+    fields.thread_id.length > 0 &&
+    typeof fields.current_agent === "string" &&
+    fields.context !== null &&
+    typeof fields.context === "object" &&
+    Array.isArray(fields.agents) &&
+    Array.isArray(fields.events) &&
+    Array.isArray(fields.guardrails)
+  );
+}
+
+export function parseSnapshot(data: unknown): ThreadState {
+  if (!isSnapshot(data)) {
     throw new Error("Invalid conversation state");
   }
   return {
     ...data,
-    events: data.events.map((event: AgentEvent) => ({
+    events: data.events.map((event) => ({
       ...event,
       timestamp: new Date(event.timestamp),
     })),
-    guardrails: data.guardrails.map((check: GuardrailCheck) => ({
+    guardrails: data.guardrails.map((check) => ({
       ...check,
       timestamp: new Date(check.timestamp),
     })),

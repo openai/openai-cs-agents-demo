@@ -2,23 +2,33 @@
   "name": "openai-airline-agentsdk-demo",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
+  "engines": {
+    "node": "26.x"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "26.x",
+      "onFail": "error"
+    }
+  },
   "scripts": {
     "dev:next": "node ./node_modules/next/dist/bin/next dev",
     "dev:server": "uv run --directory ../python-backend --locked uvicorn main:app --reload --host 0.0.0.0 --port 8000",
-    "dev": "node dev.cjs",
+    "dev": "node dev.ts",
     "build": "next build",
-    "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "test": "node --test tests/*.test.ts",
     "start": "next start",
-    "typecheck": "node ./node_modules/next/dist/bin/next typegen && node ./node_modules/typescript/bin/tsc --noEmit"
-  },
-  "engines": {
-    "node": "^22.13.0 || >=23.5.0"
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "lint": "biome lint --error-on-warnings .",
+    "typecheck": "node ./node_modules/next/dist/bin/next typegen && node ./node_modules/typescript/bin/tsc --noEmit",
+    "check": "biome check --error-on-warnings . && npm run typecheck",
+    "check:e2e": "biome check --error-on-warnings ../e2e && tsc --noEmit -p ../e2e"
   },
   "dependencies": {
     "@openai/chatkit-react": "^1.6.1",
-    "@radix-ui/react-scroll-area": "^1.4.3",
-    "class-variance-authority": "^0.7.1",
-    "clsx": "^2.1.1",
     "lucide-react": "^1.92.0",
     "next": "^16.5.2",
     "react": "^19.3.1",
@@ -26,8 +36,9 @@
     "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.11",
     "@tailwindcss/postcss": "^4.3.5",
-    "@types/node": "^22.20.8",
+    "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "concurrently": "^10.1.0",

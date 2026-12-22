@@ -1,10 +1,10 @@
 "use client";
 
-import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
+import { CheckCircle, Shield, XCircle } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Shield, CheckCircle, XCircle } from "lucide-react";
-import { PanelSection } from "./panel-section";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import type { GuardrailCheck } from "@/lib/types";
+import { PanelSection } from "./panel-section";
 
 interface GuardrailsProps {
   guardrails: GuardrailCheck[];
@@ -19,12 +19,10 @@ export function Guardrails({ guardrails, inputGuardrails }: GuardrailsProps) {
 
   const guardrailDescriptionMap: Record<string, string> = {
     "Relevance Guardrail": "Ensure messages are relevant to airline support",
-    "Jailbreak Guardrail":
-      "Detect and block attempts to bypass or override system instructions",
+    "Jailbreak Guardrail": "Detect and block attempts to bypass or override system instructions",
   };
 
-  const extractGuardrailName = (rawName: string): string =>
-    guardrailNameMap[rawName] ?? rawName;
+  const extractGuardrailName = (rawName: string): string => guardrailNameMap[rawName] ?? rawName;
 
   const guardrailsToShow: GuardrailCheck[] = inputGuardrails.map((rawName) => {
     const existing = guardrails.find((gr) => gr.name === rawName);
@@ -42,17 +40,12 @@ export function Guardrails({ guardrails, inputGuardrails }: GuardrailsProps) {
   });
 
   return (
-    <PanelSection
-      title="Guardrails"
-      icon={<Shield className="h-4 w-4 text-blue-600" />}
-    >
+    <PanelSection title="Guardrails" icon={<Shield className="h-4 w-4 text-blue-600" />}>
       <div className="grid grid-cols-3 gap-3">
         {guardrailsToShow.map((gr) => (
           <Card
             key={gr.id}
-            className={`bg-white border-gray-200 transition-all ${
-              !gr.input ? "opacity-60" : ""
-            }`}
+            className={`bg-white border-gray-200 transition-all ${!gr.input ? "opacity-60" : ""}`}
           >
             <CardHeader className="p-3 pb-1">
               <CardTitle className="text-sm flex items-center text-zinc-900">

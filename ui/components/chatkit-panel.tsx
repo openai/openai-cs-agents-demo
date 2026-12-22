@@ -1,10 +1,10 @@
 "use client";
 
 import { ChatKit, useChatKit } from "@openai/chatkit-react";
-import { sessionFetch } from "@/lib/api";
 import Script from "next/script";
 import { useEffect, useRef, useState } from "react";
-import { SeatMap, isSeatMap, type SeatMapData } from "./seat-map";
+import { sessionFetch } from "@/lib/api";
+import { isSeatMap, SeatMap, type SeatMapData } from "./seat-map";
 
 type ChatKitPanelProps = {
   initialThreadId: string;
@@ -29,10 +29,7 @@ const startScreen = {
   ],
 };
 
-export function ChatKitPanel({
-  initialThreadId,
-  onThreadChange,
-}: ChatKitPanelProps) {
+export function ChatKitPanel({ initialThreadId, onThreadChange }: ChatKitPanelProps) {
   const [showWelcome, setShowWelcome] = useState(true);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState(false);
@@ -126,11 +123,9 @@ export function ChatKitPanel({
   }
 
   return (
-    <div className="flex flex-col h-full flex-1 bg-white shadow-sm border border-gray-200 border-t-0 rounded-xl">
+    <div className="flex flex-col h-full flex-1 bg-white shadow-xs border border-gray-200 border-t-0 rounded-xl">
       <div className="bg-blue-600 text-white h-12 px-4 flex items-center rounded-t-xl">
-        <h2 className="font-semibold text-sm sm:text-base lg:text-lg">
-          Customer View
-        </h2>
+        <h2 className="font-semibold text-sm sm:text-base lg:text-lg">Customer View</h2>
       </div>
       {seatMap && (
         <SeatMap
@@ -150,12 +145,20 @@ export function ChatKitPanel({
       />
       {error ? (
         <div role="alert" className="p-3 text-sm text-red-800 bg-red-50">
-          {ready ? "Chat was interrupted. Please try again." : "Couldn’t load ChatKit. Check the domain key and access to cdn.platform.openai.com."}{" "}
-          <button className="underline" onClick={() => window.location.reload()}>
+          {ready
+            ? "Chat was interrupted. Please try again."
+            : "Couldn’t load ChatKit. Check the domain key and access to cdn.platform.openai.com."}{" "}
+          <button type="button" className="underline" onClick={() => window.location.reload()}>
             Start a new chat
           </button>
         </div>
-      ) : !ready && <p role="status" className="p-3 text-sm">Loading chat…</p>}
+      ) : (
+        !ready && (
+          <p role="status" className="p-3 text-sm">
+            Loading chat…
+          </p>
+        )
+      )}
       <div className="relative flex-1 overflow-hidden pb-1.5">
         {/* ChatKit only renders its own start screen for threads without an ID. */}
         {ready && showWelcome && !error && (
@@ -163,6 +166,7 @@ export function ChatKitPanel({
             <p className="text-2xl font-semibold mb-3">{startScreen.greeting}</p>
             {startScreen.prompts.map(({ label, prompt }) => (
               <button
+                type="button"
                 key={label}
                 className="block py-3 text-gray-600 hover:underline"
                 onClick={() => {

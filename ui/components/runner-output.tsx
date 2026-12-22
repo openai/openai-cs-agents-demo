@@ -1,16 +1,15 @@
 "use client";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
-import type { AgentEvent } from "@/lib/types";
 import {
   ArrowRightLeft,
+  ChevronDown,
+  MessageSquareMore,
+  RefreshCw,
   Wrench,
   WrenchIcon,
-  RefreshCw,
-  MessageSquareMore,
-  ChevronDown,
 } from "lucide-react";
 import { useState } from "react";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import type { AgentEvent } from "@/lib/types";
 import { PanelSection } from "./panel-section";
 
 interface RunnerOutputProps {
@@ -21,7 +20,7 @@ function formatEventName(type: string) {
   return (type.charAt(0).toUpperCase() + type.slice(1)).replace(/_/g, " ");
 }
 
-function EventIcon({ type, icon }: { type: string; icon?: string }) {
+function EventIcon({ type }: { type: string }) {
   const className = "h-4 w-4 text-zinc-600";
   switch (type) {
     case "handoff":
@@ -37,7 +36,7 @@ function EventIcon({ type, icon }: { type: string; icon?: string }) {
   }
 }
 
-function inlineValue(value: any) {
+function inlineValue(value: unknown) {
   if (value === null || value === undefined || value === "") return "null";
   if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
     return String(value);
@@ -49,7 +48,7 @@ function inlineValue(value: any) {
   }
 }
 
-function tryParseJson(value: any) {
+function tryParseJson(value: unknown): unknown {
   if (value === null || value === undefined) return null;
   if (typeof value === "object") return value;
   if (typeof value === "string") {
@@ -84,7 +83,10 @@ function groupRunnerEvents(events: AgentEvent[]) {
 function buildEventText(event: AgentEvent) {
   switch (event.type) {
     case "handoff":
-      return event.content || `${event.metadata?.source_agent ?? ""} -> ${event.metadata?.target_agent ?? ""}`.trim();
+      return (
+        event.content ||
+        `${event.metadata?.source_agent ?? ""} -> ${event.metadata?.target_agent ?? ""}`.trim()
+      );
     case "tool_call": {
       const args = event.metadata?.tool_args;
       const argsText = args !== undefined ? ` - ${inlineValue(args)}` : "";
@@ -119,9 +121,17 @@ function EventDetails({ event }: { event: AgentEvent }) {
   const isJsonResult = parsedResult !== null;
 
   const collapsedArgsText =
-    toolArgs !== undefined ? (parsedArgs ? JSON.stringify(parsedArgs) : inlineValue(toolArgs)) : null;
+    toolArgs !== undefined
+      ? parsedArgs
+        ? JSON.stringify(parsedArgs)
+        : inlineValue(toolArgs)
+      : null;
   const collapsedResultText =
-    toolResult !== undefined ? (isJsonResult ? JSON.stringify(parsedResult) : inlineValue(toolResult)) : null;
+    toolResult !== undefined
+      ? isJsonResult
+        ? JSON.stringify(parsedResult)
+        : inlineValue(toolResult)
+      : null;
 
   const text =
     event.type === "tool_call"
@@ -136,7 +146,7 @@ function EventDetails({ event }: { event: AgentEvent }) {
   return (
     <div className="flex items-start gap-2">
       <div className="flex items-center gap-1 rounded-full bg-gray-100 px-2 py-1 text-[11px] text-gray-600 shrink-0">
-        <EventIcon type={event.type} icon={event.metadata?.icon} />
+        <EventIcon type={event.type} />
         <span className="whitespace-nowrap">{formatEventName(event.type)}</span>
       </div>
       <div className="flex-1 min-w-0">
@@ -168,7 +178,7 @@ function EventDetails({ event }: { event: AgentEvent }) {
                 </>
               ) : event.type === "tool_output" && collapsedResultText ? (
                 isJsonResult ? (
-                  <span className="font-mono text-[13px] bg-gray-100 border border-gray-200 px-2 py-1 rounded">
+                  <span className="font-mono text-[13px] bg-gray-100 border border-gray-200 px-2 py-1 rounded-sm">
                     {collapsedResultText}
                   </span>
                 ) : (
@@ -192,21 +202,24 @@ function EventDetails({ event }: { event: AgentEvent }) {
           />
         </button>
         {expanded && event.type === "tool_call" && toolArgs !== undefined && (
-          <pre className="mt-2 bg-gray-100 border border-gray-200 font-mono text-xs text-gray-800 p-2 rounded-md whitespace-pre-wrap break-words">
+          <pre className="mt-2 bg-gray-100 border border-gray-200 font-mono text-xs text-gray-800 p-2 rounded-md whitespace-pre-wrap wrap-break-word">
             {JSON.stringify(parsedArgs ?? toolArgs, null, 2)}
           </pre>
         )}
-        {expanded && event.type === "tool_output" && toolResult !== undefined && (
-          isJsonResult ? (
-            <pre className="mt-2 bg-gray-100 border border-gray-200 font-mono text-xs text-gray-800 p-2 rounded-md whitespace-pre-wrap break-words">
+        {expanded &&
+          event.type === "tool_output" &&
+          toolResult !== undefined &&
+          (isJsonResult ? (
+            <pre className="mt-2 bg-gray-100 border border-gray-200 font-mono text-xs text-gray-800 p-2 rounded-md whitespace-pre-wrap wrap-break-word">
               {JSON.stringify(parsedResult, null, 2)}
             </pre>
           ) : (
-            <div className="mt-2 text-sm text-gray-800 whitespace-pre-wrap">{inlineValue(toolResult)}</div>
-          )
-        )}
+            <div className="mt-2 text-sm text-gray-800 whitespace-pre-wrap">
+              {inlineValue(toolResult)}
+            </div>
+          ))}
         {expanded && event.type === "context_update" && contextChanges && (
-          <pre className="mt-2 bg-gray-100 border border-gray-200 font-mono text-xs text-gray-800 p-2 rounded-md whitespace-pre-wrap break-words">
+          <pre className="mt-2 bg-gray-100 border border-gray-200 font-mono text-xs text-gray-800 p-2 rounded-md whitespace-pre-wrap wrap-break-word">
             {JSON.stringify(parsedContext ?? contextChanges, null, 2)}
           </pre>
         )}
@@ -224,21 +237,16 @@ export function RunnerOutput({ runnerEvents }: RunnerOutputProps) {
         title="Runner Output"
         icon={<MessageSquareMore className="h-4 w-4 text-blue-600" />}
       >
-        <ScrollArea className="h-[calc(100%-2rem)] rounded-md border border-gray-200 bg-gray-100 shadow-sm">
+        <div className="h-[calc(100%-2rem)] overflow-y-auto rounded-md border border-gray-200 bg-gray-100 shadow-xs">
           <div className="p-3 space-y-2.5">
             {runnerEvents.length === 0 ? (
-              <p className="text-center text-zinc-500 p-4">
-                No runner events yet
-              </p>
+              <p className="text-center text-zinc-500 p-4">No runner events yet</p>
             ) : (
               groupedEvents.map((group) => {
                 const agentName = group[0]?.agent ?? "Agent";
                 const key = group[0].id;
                 return (
-                  <Card
-                    key={key}
-                    className="border border-gray-200 bg-white shadow-sm rounded-lg"
-                  >
+                  <Card key={key} className="border border-gray-200 bg-white shadow-xs rounded-lg">
                     <CardHeader className="flex flex-row items-center px-3 py-2">
                       <span className="text-sm text-gray-800 font-medium">{agentName}</span>
                     </CardHeader>
@@ -253,7 +261,7 @@ export function RunnerOutput({ runnerEvents }: RunnerOutputProps) {
               })
             )}
           </div>
-        </ScrollArea>
+        </div>
       </PanelSection>
     </div>
   );

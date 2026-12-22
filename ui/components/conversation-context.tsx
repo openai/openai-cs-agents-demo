@@ -1,23 +1,23 @@
 "use client";
 
-import { PanelSection } from "./panel-section";
-import { Card, CardContent } from "@/components/ui/card";
 import { BookText } from "lucide-react";
+import { Card, CardContent } from "@/components/ui/card";
+import { PanelSection } from "./panel-section";
 
 interface ConversationContextProps {
-  context: Record<string, any>;
+  context: Record<string, unknown>;
 }
 
 export function ConversationContext({ context }: ConversationContextProps) {
-  const formatValue = (value: any) => {
+  const formatValue = (value: unknown) => {
     if (value === null || value === undefined || value === "") return "null";
     if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
       return String(value);
     }
     if (Array.isArray(value)) {
       if (value.length === 0) return "[]";
-      const primitives = value.every(
-        (item) => ["string", "number", "boolean"].includes(typeof item)
+      const primitives = value.every((item) =>
+        ["string", "number", "boolean"].includes(typeof item),
       );
       if (primitives && value.length <= 3) {
         return value.join(", ");
@@ -37,13 +37,13 @@ export function ConversationContext({ context }: ConversationContextProps) {
       title="Conversation Context"
       icon={<BookText className="h-4 w-4 text-blue-600" />}
     >
-      <Card className="bg-gradient-to-r from-white to-gray-50 border-gray-200 shadow-sm">
+      <Card className="bg-linear-to-r from-white to-gray-50 border-gray-200 shadow-xs">
         <CardContent className="p-3">
           <div className="grid grid-cols-2 gap-2">
             {Object.entries(context).map(([key, value]) => (
               <div
                 key={key}
-                className="flex items-center gap-2 bg-white p-2 rounded-md border border-gray-200 shadow-sm transition-all"
+                className="flex items-center gap-2 bg-white p-2 rounded-md border border-gray-200 shadow-xs transition-all"
               >
                 {(() => {
                   const rendered = formatValue(value);
@@ -54,7 +54,9 @@ export function ConversationContext({ context }: ConversationContextProps) {
                         <div className="text-zinc-500 font-light">{key}:</div>
                         <span
                           className={
-                            value ? "text-zinc-900 font-light break-words" : "text-gray-400 italic"
+                            value
+                              ? "text-zinc-900 font-light wrap-break-word"
+                              : "text-gray-400 italic"
                           }
                         >
                           {rendered}

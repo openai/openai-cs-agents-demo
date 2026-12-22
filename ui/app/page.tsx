@@ -9,18 +9,20 @@ export default function Home() {
   const [initial, setInitial] = useState<ThreadState | null>(null);
   const [state, setState] = useState<ThreadState | null>(null);
   const [failed, setFailed] = useState(false);
-  const [threadId, setThreadId] = useState<string | null>(null);
-  const [retry, setRetry] = useState(0);
+  // Each subscription opens a fresh stream, including retries for the same thread.
+  const [subscription, setSubscription] = useState<{ threadId: string } | null>(null);
 
   useEffect(() => {
     let mounted = true;
-    fetchBootstrapState().then((snapshot) => {
-      if (!mounted) return;
-      setThreadId(snapshot.thread_id);
-      setInitial(snapshot);
-    }).catch(() => {
-      if (mounted) setFailed(true);
-    });
+    fetchBootstrapState()
+      .then((snapshot) => {
+        if (!mounted) return;
+        setSubscription({ threadId: snapshot.thread_id });
+        setInitial(snapshot);
+      })
+      .catch(() => {
+        if (mounted) setFailed(true);
+      });
     return () => {
       mounted = false;
     };
@@ -29,8 +31,11 @@ export default function Home() {
   // Stop can end ChatKit's response before the server rolls back the turn.
   // Keep listening for the final snapshot independently of the chat response.
   useEffect(() => {
-    if (!threadId) return;
-    const source = new EventSource(`/chatkit/state/stream?thread_id=${encodeURIComponent(threadId)}`);
+    if (!subscription) return;
+    const { threadId } = subscription;
+    const source = new EventSource(
+      `/chatkit/state/stream?thread_id=${encodeURIComponent(threadId)}`,
+    );
     source.onmessage = ({ data }) => {
       try {
         const snapshot = parseSnapshot(JSON.parse(data));
@@ -47,7 +52,7 @@ export default function Home() {
       source.onerror = null;
       source.close();
     };
-  }, [threadId, retry]);
+  }, [subscription]);
 
   if (!initial) {
     return (
@@ -55,14 +60,18 @@ export default function Home() {
         {failed ? (
           <div role="alert">
             Couldn’t start the conversation. Check that the backend is running.{" "}
-            <button className="underline" onClick={() => window.location.reload()}>Retry</button>
+            <button type="button" className="underline" onClick={() => window.location.reload()}>
+              Retry
+            </button>
           </div>
-        ) : <p role="status">Starting chat…</p>}
+        ) : (
+          <p role="status">Starting chat…</p>
+        )}
       </main>
     );
   }
 
-  const current = state?.thread_id === threadId ? state : initial;
+  const current = state && state.thread_id === subscription?.threadId ? state : initial;
   return (
     <main className="flex h-screen gap-2 bg-gray-100 p-2">
       <AgentPanel
@@ -71,14 +80,14 @@ export default function Home() {
         events={current.events}
         guardrails={current.guardrails}
         context={current.context}
-        onRetry={failed ? () => setRetry((n) => n + 1) : undefined}
+        onRetry={failed && subscription ? () => setSubscription({ ...subscription }) : undefined}
       />
       <ChatKitPanel
         initialThreadId={initial.thread_id}
         onThreadChange={(id) => {
           setState(null);
           setFailed(false);
-          setThreadId(id);
+          setSubscription(id ? { threadId: id } : null);
         }}
       />
     </main>

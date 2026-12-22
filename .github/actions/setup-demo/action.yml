@@ -1,20 +1,31 @@
 name: Set up the airline demo
 description: Install the locked Python, UI and browser test dependencies
+inputs:
+  target:
+    description: Install python, typescript, or all tools including Chromium
+    default: all
 runs:
   using: composite
   steps:
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      if: inputs.target != 'python'
       with:
-        node-version: "24.24.0"
+        node-version-file: .nvmrc
         package-manager-cache: false
     - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      if: inputs.target != 'typescript'
       with:
         version: "0.13.15"
         checksum: 0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
         enable-cache: false
-    - shell: bash
+    - if: inputs.target != 'typescript'
+      shell: bash
+      run: uv sync --directory python-backend --locked
+    - if: inputs.target != 'python'
+      shell: bash
       run: |
-        uv sync --directory python-backend --locked
         npm ci --prefix ui --ignore-scripts --no-audit
         npm ci --prefix e2e --ignore-scripts --no-audit
-        e2e/node_modules/.bin/playwright install --with-deps --only-shell chromium
+    - if: inputs.target == 'all'
+      shell: bash
+      run: e2e/node_modules/.bin/playwright install --with-deps --only-shell chromium

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from datetime import datetime
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -12,6 +13,7 @@ from agents import (
     InputGuardrailResult,
     InputGuardrailTripwireTriggered,
     RawResponsesStreamEvent,
+    RunItemStreamEvent,
     ToolCallItem,
     ToolCallOutputItem,
 )
@@ -31,7 +33,24 @@ from openai.types.responses import (
 )
 
 from airline.agents import flight_information_agent, triage_agent
+from main import Session, chatkit_state_stream, subscribe
 from server import AirlineServer
+
+
+def flight_call(call_id="call", arguments="{}"):
+    return (
+        "tool_called",
+        ToolCallItem(
+            agent=flight_information_agent,
+            raw_item=ResponseFunctionToolCall(
+                id="fc_test",
+                call_id=call_id,
+                name="flight_status_tool",
+                arguments=arguments,
+                type="function_call",
+            ),
+        ),
+    )
 
 
 class DemoRun:
@@ -42,7 +61,7 @@ class DemoRun:
         self.cancelled = False
         self.error = None
         self.input_guardrail_results = []
-        self.new_items = []
+        self.steps = []
         self.last_agent = flight_information_agent
         self.final_output = "On time."
         self.partial = False
@@ -68,6 +87,8 @@ class DemoRun:
         self.context.state.flight_number = "FLT-123"
         self.started.set()
         await self.context.stream(ProgressUpdateEvent(text="Looking up FLT-123"))
+        for name, item in self.steps:
+            yield RunItemStreamEvent(name=name, item=item)
         await self.finish.wait()
         if self.partial:
             yield RawResponsesStreamEvent(
@@ -113,30 +134,32 @@ class StreamTests(IsolatedAsyncioTestCase):
 
     async def test_progress_plain_text_handoff_and_tools_once(self):
         target = flight_information_agent
-        self.demo.new_items = [
-            HandoffOutputItem(
-                agent=triage_agent,
-                source_agent=triage_agent,
-                target_agent=target,
-                raw_item={
-                    "type": "function_call_output",
-                    "call_id": "transfer",
-                    "output": target.name,
-                },
-            ),
-            ToolCallItem(
-                agent=target,
-                raw_item=ResponseFunctionToolCall(
-                    call_id="call",
-                    name="flight_status_tool",
-                    arguments="not JSON",
-                    type="function_call",
+        self.demo.steps = [
+            (
+                "handoff_occured",
+                HandoffOutputItem(
+                    agent=triage_agent,
+                    source_agent=triage_agent,
+                    target_agent=target,
+                    raw_item={
+                        "type": "function_call_output",
+                        "call_id": "transfer",
+                        "output": target.name,
+                    },
                 ),
             ),
-            ToolCallOutputItem(
-                agent=target,
-                raw_item={"type": "function_call_output", "call_id": "call", "output": "On time."},
-                output="On time.",
+            flight_call(arguments="not JSON"),
+            (
+                "tool_output",
+                ToolCallOutputItem(
+                    agent=target,
+                    raw_item={
+                        "type": "function_call_output",
+                        "call_id": "call",
+                        "output": "On time.",
+                    },
+                    output="On time.",
+                ),
             ),
         ]
         events = await self.collect()
@@ -157,8 +180,29 @@ class StreamTests(IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["events"][2]["metadata"]["call_id"], "call")
         self.assertEqual(len(self.state.input_items), 2)
 
+    async def test_tool_visible_before_next_model_response_and_rolled_back_on_stop(self):
+        self.demo.steps = [flight_call("pending")]
+        self.demo.finish.clear()
+        stream = self.server.respond(self.thread, self.message, {})
+        try:
+            await anext(stream)  # bind
+            async with asyncio.timeout(2):
+                async for event in stream:
+                    if getattr(event, "name", None) == "runner_state_update":
+                        break
+            self.assertEqual([e.content for e in self.state.events], ["flight_status_tool"])
+            self.assertFalse(self.demo.finish.is_set())
+        finally:
+            await stream.aclose()
+        self.assertEqual(self.state.events, [])
+
     async def test_failure_does_not_replay_inputs_or_leave_pending_tasks(self):
-        for error in [MaxTurnsExceeded("private"), RuntimeError("private"), None]:
+        for error in [
+            MaxTurnsExceeded("private"),
+            RuntimeError("private"),
+            asyncio.CancelledError(),
+            None,
+        ]:
             with self.subTest(error=error):
                 self.demo.error = error
                 self.demo.final_output = ""
@@ -208,6 +252,34 @@ class StreamTests(IsolatedAsyncioTestCase):
         completed = [e.item.id for e in events if isinstance(e, ThreadItemDoneEvent)]
         self.assertEqual(completed, ["partial"])
 
+    async def test_slow_listener_keeps_latest_state_without_stale_replay(self):
+        session = Session(time.monotonic() + 60, server=self.server)
+        subscription = subscribe(self.thread.id, session)
+        queue = await anext(subscription)
+        response = await chatkit_state_stream(self.thread.id, session, queue)
+        stream = response.body_iterator
+
+        async def read():
+            event = await asyncio.wait_for(anext(stream), timeout=2)
+            return json.loads(str(event).removeprefix("data: "))
+
+        self.assertEqual((await read())["events"], [])
+        await self.collect()
+        self.demo.steps = [flight_call("second")]
+        await self.collect()
+        snapshot = await read()
+        self.assertEqual(len(snapshot["events"]), 2)
+        self.assertEqual(
+            snapshot["events"], (await self.server.snapshot(self.thread.id, {}))["events"]
+        )
+        self.assertEqual(snapshot["events_delta"], snapshot["events"])
+        await stream.aclose()
+        await subscription.aclose()
+        self.assertFalse(self.server._listeners)
+        new_listener = self.server.register_listener(self.thread.id)
+        self.assertTrue(new_listener.empty())
+        self.server.unregister_listener(self.thread.id, new_listener)
+
     async def test_guardrail_broadcast_includes_only_the_failed_check(self):
         listener = self.server.register_listener(self.thread.id)
         self.demo.error = InputGuardrailTripwireTriggered(
@@ -223,7 +295,7 @@ class StreamTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.state.input_items, [])
         self.assertIsNone(self.state.context.flight_number)
         self.assertEqual(listener.qsize(), 1)
-        snapshot = json.loads(listener.get_nowait())
+        snapshot = listener.get_nowait()
         self.assertEqual([g["passed"] for g in snapshot["guardrails"]], [False])
         self.assertEqual(asyncio.all_tasks() - before, set())
         self.server.unregister_listener(self.thread.id, listener)

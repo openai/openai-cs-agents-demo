@@ -281,10 +281,19 @@ async def chatkit_state_stream(
     initial = await session.server.snapshot(thread_id, {})
 
     async def event_generator():
+        previous = initial["events"]
         yield f"data: {json.dumps(initial, default=str)}\n\n"
         while True:
-            data = await queue.get()
-            yield f"data: {data}\n\n"
+            snapshot = await queue.get()
+            events = snapshot["events"]
+            # Slow listeners skip intermediate snapshots. Compute their delta
+            # from what they actually saw, resetting after an interrupted turn.
+            start = len(previous)
+            if start and (len(events) < start or events[start - 1]["id"] != previous[-1]["id"]):
+                start = 0
+            payload = {**snapshot, "events_delta": events[start:]}
+            previous = events
+            yield f"data: {json.dumps(payload, default=str)}\n\n"
 
     return SessionStream(event_generator(), session.expires)
 

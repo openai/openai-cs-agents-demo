@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -18,6 +18,8 @@ from agents import (
     InputGuardrailTripwireTriggered,
     ItemHelpers,
     MessageOutputItem,
+    RunItem,
+    RunItemStreamEvent,
     Runner,
     RunResultStreaming,
     ToolCallItem,
@@ -166,7 +168,9 @@ class ConversationState:
 
 
 async def _agent_events(
-    context: AirlineAgentChatContext, result: RunResultStreaming
+    context: AirlineAgentChatContext,
+    result: RunResultStreaming,
+    on_item: Callable[[RunItem], Awaitable[None]],
 ) -> AsyncGenerator[ThreadStreamEvent]:
     """Let ChatKit finish consuming the SDK stream even when the client disconnects."""
     events: asyncio.Queue[ThreadStreamEvent | None] = asyncio.Queue(maxsize=1)
@@ -180,8 +184,18 @@ async def _agent_events(
     async def stream_events():
         nonlocal failure
         try:
-            async for item in result.stream_events():
-                yield item
+            async for event in result.stream_events():
+                # ChatKit consumes run items without emitting a UI event. Publish
+                # them now, even if the tool or the next model call takes a while.
+                if not stopping and isinstance(event, RunItemStreamEvent):
+                    await on_item(event.item)
+                yield event
+        except asyncio.CancelledError:
+            # A provider can cancel its own operation. Preserve actual task cancellation.
+            task = asyncio.current_task()
+            if task and task.cancelling():
+                raise
+            failure = AgentsException("The agent stream was interrupted.")
         except Exception as exc:  # noqa: BLE001 - re-raised after the converter drains
             failure = exc
 
@@ -213,6 +227,7 @@ async def _agent_events(
         with CancelScope(shield=True):
             await asyncio.shield(task)
     if failure is not None:
+        result.cancel()
         raise failure
 
 
@@ -224,7 +239,6 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         super().__init__(self.store)
         self._state: dict[str, ConversationState] = {}
         self._listeners: dict[str, list[asyncio.Queue]] = {}
-        self._last_event_index: dict[str, int] = {}
 
     def _state_for_thread(self, thread_id: str) -> ConversationState:
         if thread_id not in self._state:
@@ -250,7 +264,6 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
     def forget_thread(self, thread_id: str) -> None:
         """Drop runner data when ChatKit deletes a thread without active listeners."""
         self._state.pop(thread_id, None)
-        self._last_event_index.pop(thread_id, None)
 
     def _record_guardrails(
         self,
@@ -389,7 +402,6 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         first_event = len(state.events)
         update = ClientEffectEvent(name="runner_state_update", data={"thread_id": thread.id})
         error = None
-        seen = 0
         emitted_ids: set[str] = set()
         refusal = False
         has_text = False
@@ -403,23 +415,17 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
             # Only the starting agent runs input checks, even if we hand off.
             required_checks = result.current_agent.input_guardrails
 
-            def record_items() -> bool:
-                nonlocal seen
-                items = result.new_items[seen:]
-                seen += len(items)
-                if not items:
-                    return False
+            async def record_item(item: RunItem) -> None:
                 events, state.current_agent_name = self._record_events(
-                    items, state.current_agent_name, thread.id
+                    [item], state.current_agent_name, thread.id
                 )
                 state.events.extend(events)
-                return bool(events)
+                if events and not isinstance(item, MessageOutputItem):
+                    await self._broadcast_state(thread, context)
+                    await chat_context.stream(update)
 
-            async with aclosing(_agent_events(chat_context, result)) as stream:
+            async with aclosing(_agent_events(chat_context, result, record_item)) as stream:
                 async for event in stream:
-                    if record_items():
-                        await self._broadcast_state(thread, context)
-                        yield update
                     if isinstance(event, (ThreadItemAddedEvent, ThreadItemDoneEvent)):
                         emitted_ids.add(event.item.id)
                         if isinstance(event.item, AssistantMessageItem):
@@ -440,7 +446,6 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
             ]
             if any(check not in passed_checks for check in required_checks):
                 raise AgentsException("Input checks did not complete.")
-            record_items()
             if not has_text:
                 # Some providers return final text without any output_item.done event.
                 if not isinstance(result.final_output, str) or not result.final_output.strip():
@@ -552,47 +557,26 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
     def has_listeners(self, thread_id: str) -> bool:
         return bool(self._listeners.get(thread_id))
 
-    def _register_listener(self, thread_id: str) -> asyncio.Queue:
-        # The endpoint sends the initial snapshot. Only retain the latest update.
-        q: asyncio.Queue = asyncio.Queue(maxsize=1)
-        self._listeners.setdefault(thread_id, []).append(q)
-        return q
-
     def register_listener(self, thread_id: str) -> asyncio.Queue:
-        """Public wrapper for listener registration."""
-        return self._register_listener(thread_id)
+        # The endpoint sends a fresh initial snapshot. Never replay an older
+        # cached copy after it, or let a slow client queue unlimited snapshots.
+        queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+        self._listeners.setdefault(thread_id, []).append(queue)
+        return queue
 
-    def _unregister_listener(self, thread_id: str, queue: asyncio.Queue) -> None:
+    def unregister_listener(self, thread_id: str, queue: asyncio.Queue) -> None:
         listeners = self._listeners.get(thread_id, [])
         if queue in listeners:
             listeners.remove(queue)
-        if not listeners and thread_id in self._listeners:
+        if not listeners:
             self._listeners.pop(thread_id, None)
-
-    def unregister_listener(self, thread_id: str, queue: asyncio.Queue) -> None:
-        """Public wrapper for listener cleanup."""
-        self._unregister_listener(thread_id, queue)
 
     async def _broadcast_state(self, thread: ThreadMetadata, context: dict[str, Any]) -> None:
         listeners = self._listeners.get(thread.id, [])
         if not listeners:
             return
         snap = await self.snapshot(thread.id, context)
-        # Compute delta of new events since last broadcast to reduce payloads
-        last_idx = self._last_event_index.get(thread.id, 0)
-        total_events = len(snap.get("events", []))
-        delta = (
-            snap.get("events", [])[last_idx:]
-            if total_events >= last_idx
-            else snap.get("events", [])
-        )
-        self._last_event_index[thread.id] = total_events
-        payload_obj = {
-            **snap,
-            "events_delta": delta,
-        }
-        payload = json.dumps(payload_obj, default=str)
-        for q in list(listeners):
-            if q.full():
-                q.get_nowait()
-            q.put_nowait(payload)
+        for queue in listeners:
+            if queue.full():
+                queue.get_nowait()
+            queue.put_nowait(snap)

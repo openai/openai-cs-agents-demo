@@ -4,14 +4,14 @@ from main import app
 
 
 def test_health():
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8103") as client:
         response = client.get("/health")
         assert response.status_code == 200
         assert response.json() == {"status": "healthy"}
 
 
 def test_bootstrap_creates_a_thread_shared_with_chatkit():
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8103") as client:
         response = client.get("/chatkit/bootstrap")
         assert response.status_code == 200
         snapshot = response.json()

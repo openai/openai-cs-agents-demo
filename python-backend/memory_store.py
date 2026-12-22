@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -16,11 +16,18 @@ class _ThreadState:
 
 
 class MemoryStore(Store[dict[str, Any]]):
-    """Simple in-memory store compatible with the ChatKit server interface."""
+    """Private to one browser session. Only save_thread may create a thread."""
 
     def __init__(self) -> None:
         self._threads: dict[str, _ThreadState] = {}
         self._attachments: dict[str, Attachment] = {}
+
+    def generate_thread_id(self, context: dict[str, Any]) -> str:
+        return f"thr_{uuid4().hex}"
+
+    @property
+    def thread_ids(self) -> list[str]:
+        return list(self._threads)
 
     def generate_attachment_id(self, mime_type: str, context: dict[str, Any]) -> str:
         """Return a new identifier for an attachment."""
@@ -87,19 +94,17 @@ class MemoryStore(Store[dict[str, Any]]):
         )
 
     async def delete_thread(self, thread_id: str, context: dict[str, Any]) -> None:
-        self._threads.pop(thread_id, None)
+        if self._threads.pop(thread_id, None) is None:
+            raise NotFoundError("Thread not found")
 
     # -- Thread items ----------------------------------------------------
+    def item_count(self, thread_id: str) -> int:
+        return len(self._items(thread_id))
+
     def _items(self, thread_id: str) -> list[ThreadItem]:
         state = self._threads.get(thread_id)
         if state is None:
-            # Keep the store's naive UTC timestamps compatible with existing thread data.
-            created_at = datetime.now(UTC).replace(tzinfo=None)
-            state = _ThreadState(
-                thread=ThreadMetadata(id=thread_id, created_at=created_at),
-                items=[],
-            )
-            self._threads[thread_id] = state
+            raise NotFoundError("Thread not found")
         return state.items
 
     async def load_thread_items(

@@ -2,6 +2,7 @@
 
 import { ChatKit, useChatKit } from "@openai/chatkit-react";
 import React from "react";
+import { sessionFetch } from "@/lib/api";
 
 type ChatKitPanelProps = {
   initialThreadId?: string | null;
@@ -26,6 +27,7 @@ export function ChatKitPanel({
   const chatkit = useChatKit({
     api: {
       url: "/chatkit",
+      fetch: sessionFetch,
       domainKey: CHATKIT_DOMAIN_KEY,
     },
     composer: {

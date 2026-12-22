@@ -23,7 +23,6 @@ from agents import (
 from agents.exceptions import AgentsException, MaxTurnsExceeded
 from chatkit.agents import stream_agent_response
 from chatkit.server import ChatKitServer
-from chatkit.store import NotFoundError
 from chatkit.types import (
     Action,
     AssistantMessageContent,
@@ -159,13 +158,14 @@ class ConversationState:
 
 
 class AirlineServer(ChatKitServer[dict[str, Any]]):
+    store: MemoryStore
+
     def __init__(self) -> None:
         self.store = MemoryStore()
         super().__init__(self.store)
         self._state: dict[str, ConversationState] = {}
         self._listeners: dict[str, list[asyncio.Queue]] = {}
         self._last_event_index: dict[str, int] = {}
-        self._last_snapshot: dict[str, str] = {}
 
     def _state_for_thread(self, thread_id: str) -> ConversationState:
         if thread_id not in self._state:
@@ -175,11 +175,8 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
     async def _ensure_thread(
         self, thread_id: str | None, context: dict[str, Any]
     ) -> ThreadMetadata:
-        if thread_id:
-            try:
-                return await self.store.load_thread(thread_id, context)
-            except NotFoundError:
-                pass
+        if thread_id is not None:
+            return await self.store.load_thread(thread_id, context)
         new_thread = ThreadMetadata(
             id=self.store.generate_thread_id(context), created_at=datetime.now()
         )
@@ -190,6 +187,11 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
     async def ensure_thread(self, thread_id: str | None, context: dict[str, Any]) -> ThreadMetadata:
         """Public wrapper to ensure a thread exists."""
         return await self._ensure_thread(thread_id, context)
+
+    def forget_thread(self, thread_id: str) -> None:
+        """Drop runner data when ChatKit deletes a thread without active listeners."""
+        self._state.pop(thread_id, None)
+        self._last_event_index.pop(thread_id, None)
 
     def _record_guardrails(
         self,
@@ -473,16 +475,13 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         }
 
     # -- Streaming state updates to UI listeners ---------------------------------
+    def has_listeners(self, thread_id: str) -> bool:
+        return bool(self._listeners.get(thread_id))
+
     def _register_listener(self, thread_id: str) -> asyncio.Queue:
-        q: asyncio.Queue = asyncio.Queue()
+        # The endpoint sends the initial snapshot. Only retain the latest update.
+        q: asyncio.Queue = asyncio.Queue(maxsize=1)
         self._listeners.setdefault(thread_id, []).append(q)
-        # Push last snapshot if available so late listeners get current state immediately.
-        last = self._last_snapshot.get(thread_id)
-        if last:
-            try:
-                q.put_nowait(last)
-            except asyncio.QueueFull:
-                pass
         return q
 
     def register_listener(self, thread_id: str) -> asyncio.Queue:
@@ -519,9 +518,7 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
             "events_delta": delta,
         }
         payload = json.dumps(payload_obj, default=str)
-        self._last_snapshot[thread.id] = payload
         for q in list(listeners):
-            try:
-                q.put_nowait(payload)
-            except asyncio.QueueFull:
-                pass
+            if q.full():
+                q.get_nowait()
+            q.put_nowait(payload)

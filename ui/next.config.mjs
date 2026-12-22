@@ -1,3 +1,6 @@
+// Next embeds these rewrites at build time. Keep browser tests on their own ports.
+const backend = `http://127.0.0.1:${Number(process.env.DEMO_BACKEND_PORT ?? 8000)}`;
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   devIndicators: false,
@@ -9,15 +12,15 @@ const nextConfig = {
     return [
       {
         source: "/chat",
-        destination: "http://127.0.0.1:8000/chat",
+        destination: `${backend}/chat`,
       },
       {
         source: "/chatkit",
-        destination: "http://127.0.0.1:8000/chatkit",
+        destination: `${backend}/chatkit`,
       },
       {
         source: "/chatkit/:path*",
-        destination: "http://127.0.0.1:8000/chatkit/:path*",
+        destination: `${backend}/chatkit/:path*`,
       },
     ];
   },

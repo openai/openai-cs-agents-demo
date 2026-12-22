@@ -8,7 +8,7 @@ This repository contains a demo of a Customer Service interface built on top of 
 
 It is composed of two parts:
 
-1. A python backend that handles the agent orchestration logic, implementing the Agents SDK [customer service example](https://github.com/openai/openai-agents-python/tree/main/examples/customer_service)
+1. A Python backend that handles the agent orchestration logic, implementing the Agents SDK [customer service example](https://github.com/openai/openai-agents-python/tree/main/examples/customer_service)
 
 2. A Next.js UI allowing the visualization of the agent orchestration process and providing a chat interface. It uses [ChatKit](https://openai.github.io/chatkit-js/) to provide a high-quality chat interface.
 
@@ -16,69 +16,51 @@ It is composed of two parts:
 
 ## How to use
 
-### Setting your OpenAI API key
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and, for the UI, [Node.js](https://nodejs.org/) with npm. Start each example from the repository root.
 
-You can set your OpenAI API key in your environment variables by running the following command in your terminal:
+### Set your OpenAI API key
+
+Set your [OpenAI API key](https://platform.openai.com/api-keys) in the terminal where you start the app.
 
 ```bash
 export OPENAI_API_KEY=your_api_key
 ```
 
-You can also follow [these instructions](https://platform.openai.com/docs/libraries#create-and-export-an-api-key) to set your OpenAI key at a global level.
+Alternatively, put `OPENAI_API_KEY=your_api_key` in `python-backend/.env`. Run `UV_ENV_FILE=.env npm run dev` from `ui` or add `--env-file .env` immediately after `uv run` when starting the backend alone.
 
-Alternatively, you can set the `OPENAI_API_KEY` environment variable in an `.env` file at the root of the `python-backend` folder. You will need to install the `python-dotenv` package to load the environment variables from the `.env` file. And then, add these lines of code to your app:
-
-```bash
-from dotenv import load_dotenv
-
-load_dotenv()
-```
-
-### Install dependencies
-
-The backend is tested on Python 3.12. Run these commands from the repository root.
-
-```bash
-cd python-backend
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install --require-hashes -r requirements.txt
-```
-
-To update the backend dependencies, edit the direct dependencies in `python-backend/requirements.in` as needed. From `python-backend`, run the [uv](https://docs.astral.sh/uv/) command at the top of `requirements.txt` with `--upgrade` to refresh the pins and hashes.
-
-For the UI, start from the repository root in a separate terminal.
+### Run the UI and backend
 
 ```bash
 cd ui
-npm install
-```
-
-### Run the app
-
-You can either run the backend independently if you want to use a separate UI, or run both the UI and backend at the same time.
-
-#### Run the backend independently
-
-From the `python-backend` folder, run:
-
-```bash
-python -m uvicorn main:app --reload --port 8000
-```
-
-The backend will be available at: [http://localhost:8000](http://localhost:8000)
-
-#### Run the UI & backend simultaneously
-
-From the `ui` folder, run:
-
-```bash
+npm ci
 npm run dev
 ```
 
-The frontend will be available at: [http://localhost:3000](http://localhost:3000)
+Open [http://localhost:3000](http://localhost:3000). The dev script also starts the backend on port 8000. On first run, uv installs Python 3.15 if needed and creates `python-backend/.venv` from `uv.lock`.
 
-This command will also start the backend.
+### Run the backend alone
+
+```bash
+cd python-backend
+uv run --locked uvicorn main:app --reload --port 8000
+```
+
+Check [http://localhost:8000/health](http://localhost:8000/health) to verify that the backend is running.
+
+### Backend development
+
+These checks run without an API key.
+
+```bash
+cd python-backend
+uv sync --locked
+uv run ruff check
+uv run ruff format --check
+uv run ty check
+uv run pytest
+```
+
+Use `uv run ruff format` to format the code. Add runtime dependencies with `uv add` and development tools with `uv add --dev`. Run `uv lock --upgrade` to refresh the pinned versions and hashes. Commit changes to `pyproject.toml` and `uv.lock` together.
 
 ## Customization
 

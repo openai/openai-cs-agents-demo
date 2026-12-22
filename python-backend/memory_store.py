@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
-from typing import Any, Dict, List
 
 from chatkit.store import NotFoundError, Store
 from chatkit.types import Attachment, Page, Thread, ThreadItem, ThreadMetadata
@@ -12,15 +12,15 @@ from chatkit.types import Attachment, Page, Thread, ThreadItem, ThreadMetadata
 @dataclass
 class _ThreadState:
     thread: ThreadMetadata
-    items: List[ThreadItem]
+    items: list[ThreadItem]
 
 
 class MemoryStore(Store[dict[str, Any]]):
     """Simple in-memory store compatible with the ChatKit server interface."""
 
     def __init__(self) -> None:
-        self._threads: Dict[str, _ThreadState] = {}
-        self._attachments: Dict[str, Attachment] = {}
+        self._threads: dict[str, _ThreadState] = {}
+        self._attachments: dict[str, Attachment] = {}
 
     def generate_attachment_id(self, mime_type: str, context: dict[str, Any]) -> str:
         """Return a new identifier for an attachment."""
@@ -90,11 +90,13 @@ class MemoryStore(Store[dict[str, Any]]):
         self._threads.pop(thread_id, None)
 
     # -- Thread items ----------------------------------------------------
-    def _items(self, thread_id: str) -> List[ThreadItem]:
+    def _items(self, thread_id: str) -> list[ThreadItem]:
         state = self._threads.get(thread_id)
         if state is None:
+            # Keep the store's naive UTC timestamps compatible with existing thread data.
+            created_at = datetime.now(UTC).replace(tzinfo=None)
             state = _ThreadState(
-                thread=ThreadMetadata(id=thread_id, created_at=datetime.utcnow()),
+                thread=ThreadMetadata(id=thread_id, created_at=created_at),
                 items=[],
             )
             self._threads[thread_id] = state
@@ -110,7 +112,7 @@ class MemoryStore(Store[dict[str, Any]]):
     ) -> Page[ThreadItem]:
         items = [item.model_copy(deep=True) for item in self._items(thread_id)]
         items.sort(
-            key=lambda item: getattr(item, "created_at", datetime.utcnow()),
+            key=lambda item: item.created_at,
             reverse=(order == "desc"),
         )
 

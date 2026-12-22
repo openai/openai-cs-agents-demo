@@ -1,7 +1,5 @@
 from __future__ import annotations as _annotations
 
-from pydantic import BaseModel
-
 from agents import (
     Agent,
     GuardrailFunctionOutput,
@@ -10,6 +8,9 @@ from agents import (
     TResponseInputItem,
     input_guardrail,
 )
+from pydantic import BaseModel
+
+from .context import AirlineAgentChatContext
 
 GUARDRAIL_MODEL = "gpt-4.1-mini"
 
@@ -38,7 +39,9 @@ guardrail_agent = Agent(
 
 @input_guardrail(name="Relevance Guardrail")
 async def relevance_guardrail(
-    context: RunContextWrapper[None], agent: Agent, input: str | list[TResponseInputItem]
+    context: RunContextWrapper[AirlineAgentChatContext],
+    agent: Agent,
+    input: str | list[TResponseInputItem],
 ) -> GuardrailFunctionOutput:
     """Guardrail to check if input is relevant to airline topics."""
     result = await Runner.run(
@@ -76,7 +79,9 @@ jailbreak_guardrail_agent = Agent(
 
 @input_guardrail(name="Jailbreak Guardrail")
 async def jailbreak_guardrail(
-    context: RunContextWrapper[None], agent: Agent, input: str | list[TResponseInputItem]
+    context: RunContextWrapper[AirlineAgentChatContext],
+    agent: Agent,
+    input: str | list[TResponseInputItem],
 ) -> GuardrailFunctionOutput:
     """Guardrail to detect jailbreak attempts."""
     result = await Runner.run(

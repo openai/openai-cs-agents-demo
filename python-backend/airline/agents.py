@@ -185,9 +185,7 @@ async def on_seat_booking_handoff(context: RunContextWrapper[AirlineAgentChatCon
         )
 
 
-async def on_booking_handoff(
-    context: RunContextWrapper[AirlineAgentChatContext]
-) -> None:
+async def on_booking_handoff(context: RunContextWrapper[AirlineAgentChatContext]) -> None:
     """Prepare context when handing off to booking and cancellation."""
     apply_itinerary_defaults(context.context.state)
     if context.context.state.confirmation_number is None:

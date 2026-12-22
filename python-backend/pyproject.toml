@@ -1,0 +1,25 @@
+[project]
+name = "openai-cs-agents-demo"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.168.1",
+    "openai-agents>=0.27.0",
+    "openai-chatkit>=1.6.6",
+    "pydantic>=2.14.4",
+    "uvicorn>=0.57.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.18.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
+]
+
+[tool.pytest]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100

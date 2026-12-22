@@ -2,10 +2,10 @@ from __future__ import annotations as _annotations
 
 import json
 import os
-from typing import Any, Dict
+from typing import Annotated, Any
 
 from chatkit.server import StreamingResult
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 
@@ -46,10 +46,11 @@ def get_server() -> AirlineServer:
     return chat_server
 
 
+ServerDep = Annotated[AirlineServer, Depends(get_server)]
+
+
 @app.post("/chatkit")
-async def chatkit_endpoint(
-    request: Request, server: AirlineServer = Depends(get_server)
-) -> Response:
+async def chatkit_endpoint(request: Request, server: ServerDep) -> Response:
     payload = await request.body()
     result = await server.process(payload, {"request": request})
     if isinstance(result, StreamingResult):
@@ -60,25 +61,17 @@ async def chatkit_endpoint(
 
 
 @app.get("/chatkit/state")
-async def chatkit_state(
-    thread_id: str = Query(...),
-    server: AirlineServer = Depends(get_server),
-) -> Dict[str, Any]:
+async def chatkit_state(thread_id: str, server: ServerDep) -> dict[str, Any]:
     return await server.snapshot(thread_id, {"request": None})
 
 
 @app.get("/chatkit/bootstrap")
-async def chatkit_bootstrap(
-    server: AirlineServer = Depends(get_server),
-) -> Dict[str, Any]:
+async def chatkit_bootstrap(server: ServerDep) -> dict[str, Any]:
     return await server.snapshot(None, {"request": None})
 
 
 @app.get("/chatkit/state/stream")
-async def chatkit_state_stream(
-    thread_id: str = Query(...),
-    server: AirlineServer = Depends(get_server),
-):
+async def chatkit_state_stream(thread_id: str, server: ServerDep):
     thread = await server.ensure_thread(thread_id, {"request": None})
     queue = server.register_listener(thread.id)
 
@@ -96,7 +89,7 @@ async def chatkit_state_stream(
 
 
 @app.get("/health")
-async def health_check() -> Dict[str, str]:
+async def health_check() -> dict[str, str]:
     return {"status": "healthy"}
 
 

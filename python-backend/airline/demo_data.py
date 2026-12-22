@@ -1,10 +1,23 @@
 from __future__ import annotations as _annotations
 
 from copy import deepcopy
+from typing import TypedDict
 
 from .context import AirlineAgentContext
 
-MOCK_ITINERARIES = {
+
+class Itinerary(TypedDict):
+    name: str
+    passenger_name: str
+    confirmation_number: str
+    seat_number: str
+    baggage_tag: str
+    segments: list[dict[str, str]]
+    rebook_options: list[dict[str, str]]
+    vouchers: dict[str, str]
+
+
+MOCK_ITINERARIES: dict[str, Itinerary] = {
     "disrupted": {
         "name": "Paris to New York to Austin",
         "passenger_name": "Morgan Lee",
@@ -99,7 +112,7 @@ def apply_itinerary_defaults(ctx: AirlineAgentContext, scenario_key: str | None 
         ctx.destination = ctx.destination or segments[-1].get("destination")
 
 
-def get_itinerary_for_flight(flight_number: str | None) -> tuple[str, dict] | None:
+def get_itinerary_for_flight(flight_number: str | None) -> tuple[str, Itinerary] | None:
     """Return (scenario_key, itinerary) if the flight is present in a mock itinerary."""
     if not flight_number:
         return None
@@ -113,7 +126,7 @@ def get_itinerary_for_flight(flight_number: str | None) -> tuple[str, dict] | No
     return None
 
 
-def active_itinerary(ctx: AirlineAgentContext) -> tuple[str, dict]:
+def active_itinerary(ctx: AirlineAgentContext) -> tuple[str, Itinerary]:
     """Resolve the active itinerary for the current context."""
     if ctx.scenario and ctx.scenario in MOCK_ITINERARIES:
         return ctx.scenario, MOCK_ITINERARIES[ctx.scenario]

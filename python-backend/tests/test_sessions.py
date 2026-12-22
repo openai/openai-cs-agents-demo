@@ -422,8 +422,9 @@ def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
                     await self.context.stream(ClientEffectEvent(name="write_probe", data={}))
                 await stopped.wait()
                 if stop == "uvicorn":
-                    # Model asynchronous SDK teardown before the next request can start.
-                    await asyncio.sleep(0.01)
+                    # A disconnect can start teardown just before the stream deadline.
+                    # Hold the SDK open past that deadline to test both cancellations.
+                    await asyncio.sleep(0.1)
                 drained.set()
                 if False:
                     yield
@@ -442,7 +443,7 @@ def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
                     await asyncio.Event().wait()
                 raise BrokenPipeError
 
-        if stop in ("timeout", "stalled_write"):
+        if stop in ("timeout", "stalled_write", "uvicorn"):
             monkeypatch.setattr(main, "RUN_SECONDS", 0.05)
         disconnect = started if stop == "uvicorn" else None
         task = asyncio.create_task(

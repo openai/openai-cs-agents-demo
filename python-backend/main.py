@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, AsyncIterable
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
+from anyio import fail_after
 from chatkit.server import NonStreamingResult, StreamingResult
 from chatkit.store import NotFoundError
 from chatkit.types import (
@@ -229,7 +230,9 @@ class SessionStream(StreamingResponse):
                 raise TimeoutError
 
         try:
-            async with asyncio.timeout(self.deadline - time.monotonic()):
+            # Use the same cancellation scopes as Starlette so the deadline
+            # cannot interrupt the converter's shielded disconnect cleanup.
+            with fail_after(self.deadline - time.monotonic()):
                 await super().stream_response(send_if_current)
         except TimeoutError:
             if sending:

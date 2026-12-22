@@ -8,7 +8,11 @@ from agents import RunContextWrapper, function_tool
 from chatkit.types import ProgressUpdateEvent
 
 from .context import AirlineAgentChatContext
-from .demo_data import active_itinerary, apply_itinerary_defaults, get_itinerary_for_flight
+from .demo_data import (
+    active_itinerary,
+    apply_itinerary_defaults,
+    get_itinerary_for_flight,
+)
 
 
 @function_tool(
@@ -74,16 +78,37 @@ async def get_trip_details(
     )
 
 
+def _seat_code(seat: str) -> str:
+    # NY950 includes a display label in the seat saved by book_new_flight.
+    return seat.strip().upper().removesuffix(" (FRONT ROW)").rstrip()
+
+
 @function_tool
 async def update_seat(
     context: RunContextWrapper[AirlineAgentChatContext], confirmation_number: str, new_seat: str
 ) -> str:
-    """Update the seat for a given confirmation number."""
-    apply_itinerary_defaults(context.context.state)
-    context.context.state.confirmation_number = confirmation_number
-    context.context.state.seat_number = new_seat
-    assert context.context.state.flight_number is not None, "Flight number is required"
-    return f"Updated seat to {new_seat} for confirmation number {confirmation_number}"
+    """Assign a seat and report whether the customer's seat changed."""
+    state = context.context.state
+    confirmation = confirmation_number.strip().upper()
+    seat = _seat_code(new_seat)
+    if not confirmation or not seat:
+        return "A confirmation number and seat are required. No change was made."
+
+    # Defaults can fill in both fields, so only compare a seat already on this booking.
+    previous = None
+    if (state.confirmation_number or "").strip().upper() == confirmation:
+        previous = state.seat_number
+    apply_itinerary_defaults(state)
+    assert state.flight_number is not None, "Flight number is required"
+
+    if previous and _seat_code(previous) == seat:
+        return f"Seat {seat} was already assigned on confirmation {confirmation}. No change was made."
+
+    state.confirmation_number = confirmation
+    state.seat_number = seat
+    if previous:
+        return f"Changed seat from {previous} to {seat} on confirmation {confirmation}."
+    return f"Assigned seat {seat} on confirmation {confirmation}."
 
 
 @function_tool(

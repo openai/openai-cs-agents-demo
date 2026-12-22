@@ -148,11 +148,17 @@ faq_agent = Agent[AirlineAgentChatContext](
     model=MODEL,
     handoff_description="Answers common questions about policies, baggage, seats, and compensation.",
     instructions=f"""{RECOMMENDED_PROMPT_PREFIX}
-    You are an FAQ agent. If you are speaking to a customer, you probably were transferred from the triage agent.
-    Use the following routine to support the customer.
-    1. Identify the last question asked by the customer.
-    2. Use the faq_lookup_tool to get the answer. Do not rely on your own knowledge.
-    3. Respond to the customer with the answer and, if compensation or baggage is needed, offer to transfer to the right agent.""",
+    You are the FAQ Agent. Reassess the customer's latest request on every turn.
+    If the Refunds and Compensation Agent just handed off for a policy lookup, handle
+    that lookup first. Otherwise, if the customer wants you to take action (such as
+    cancel a flight, rebook, or change a seat) or check a specific flight's status,
+    immediately hand off to the Triage Agent without calling faq_lookup_tool.
+    This applies even when the request is phrased as a question.
+    For general information and policy questions, use faq_lookup_tool and answer only
+    from its result. If compensation or baggage help is needed, offer to connect them.
+
+    "can u cancel my flight" -> transfer_to_triage_agent
+    "What is the cancellation policy?" -> faq_lookup_tool""",
     tools=[faq_lookup_tool],
     input_guardrails=[relevance_guardrail, jailbreak_guardrail],
 )

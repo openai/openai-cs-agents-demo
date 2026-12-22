@@ -11,7 +11,6 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from agents import (
-    Handoff,
     HandoffOutputItem,
     InputGuardrailTripwireTriggered,
     ItemHelpers,
@@ -245,47 +244,19 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
                     )
                 )
             elif isinstance(item, HandoffOutputItem):
+                source = item.source_agent.name
+                target = item.target_agent.name
                 events.append(
                     AgentEvent(
                         id=uuid4().hex,
                         type="handoff",
-                        agent=item.source_agent.name,
-                        content=f"{item.source_agent.name} -> {item.target_agent.name}",
-                        metadata={"source_agent": item.source_agent.name, "target_agent": item.target_agent.name},
+                        agent=source,
+                        content=f"{source} -> {target}",
+                        metadata={"source_agent": source, "target_agent": target},
                         timestamp=now_ms,
                     )
                 )
-
-                from_agent = item.source_agent
-                to_agent = item.target_agent
-                ho = next(
-                    (
-                        h
-                        for h in getattr(from_agent, "handoffs", [])
-                        if isinstance(h, Handoff) and getattr(h, "agent_name", None) == to_agent.name
-                    ),
-                    None,
-                )
-                if ho:
-                    fn = ho.on_invoke_handoff
-                    fv = fn.__code__.co_freevars
-                    cl = fn.__closure__ or []
-                    if "on_handoff" in fv:
-                        idx = fv.index("on_handoff")
-                        if idx < len(cl) and cl[idx].cell_contents:
-                            cb = cl[idx].cell_contents
-                            cb_name = getattr(cb, "__name__", repr(cb))
-                            events.append(
-                                AgentEvent(
-                                    id=uuid4().hex,
-                                    type="tool_call",
-                                    agent=to_agent.name,
-                                    content=cb_name,
-                                    timestamp=now_ms,
-                                )
-                            )
-
-                active_agent = to_agent.name
+                active_agent = target
             elif isinstance(item, ToolCallItem):
                 tool_name = getattr(item.raw_item, "name", None)
                 raw_args = getattr(item.raw_item, "arguments", None)

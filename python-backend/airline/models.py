@@ -3,6 +3,7 @@
 import os
 
 from agents import ModelSettings
+from agents.models import get_default_model_settings
 from openai.types.shared import Reasoning
 
 _LUNA = "gpt-6-luna"
@@ -14,4 +15,4 @@ def guardrail_settings() -> ModelSettings:
     # Both classifiers block the first response. Luna defaults to medium reasoning.
     if GUARDRAIL_MODEL == _LUNA:
         return ModelSettings(reasoning=Reasoning(effort="none"), verbosity="low")
-    return ModelSettings()
+    return get_default_model_settings(GUARDRAIL_MODEL)

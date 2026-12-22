@@ -24,13 +24,19 @@ async function sendMessage(widget, text) {
     if (!response.ok) throw new Error("ChatKit returned " + response.status);
     const stream = await response.text();
     element.dispatchEvent(new CustomEvent("chatkit.response.end"));
-    return stream
+    const events = stream
       .split("\n")
       .filter((line) => line.startsWith("data:"))
-      .map((line) => JSON.parse(line.slice(5)))
+      .map((line) => JSON.parse(line.slice(5)));
+    const streamed = events
+      .filter((event) => event.update?.type === "assistant_message.content_part.text_delta")
+      .map((event) => event.update.delta)
+      .join("");
+    const completed = events
       .filter((event) => event.type === "thread.item.done" && event.item.type === "assistant_message")
       .flatMap((event) => event.item.content.map((part) => part.text))
       .join("");
+    return { streamed, completed };
   }, text);
 }
 
@@ -54,13 +60,14 @@ test("flight lookup and guardrail update the agent panel", async ({ page, baseUR
   await expect(page.getByText("No runner events yet")).toBeVisible();
 
   const status = await sendMessage(widget, "What is the status of FLT-123?");
-  expect(status).toContain("Departing from A10.");
+  expect(status.streamed).toBe("Departing from A10.");
+  expect(status.completed).toBe(status.streamed);
   await expect(page.getByText("Triage Agent -> Flight Information Agent")).toBeVisible();
   await expect(page.getByText("flight_status_tool", { exact: true })).toBeVisible();
   await expect(page.getByText(/Gate: A10/)).toBeVisible();
 
   const refusal = await sendMessage(widget, "Write a poem about strawberries.");
-  expect(refusal).toContain("only answer questions related to airline travel");
-  expect(refusal).not.toContain("This response must be blocked.");
+  expect(refusal.completed).toContain("only answer questions related to airline travel");
+  expect(refusal.completed).not.toContain("This response must be blocked.");
   await expect(page.getByText("Failed", { exact: true })).toBeVisible();
 });

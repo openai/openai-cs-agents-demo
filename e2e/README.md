@@ -18,8 +18,10 @@ Playwright starts the production UI on 127.0.0.1:3104 and FastAPI on
 time. Rebuild without the port override before starting the UI normally.
 
 The offline test substitutes the hosted ChatKit widget and scripts the model
-responses with the Agents SDK. It sends two turns through the real ChatKit API,
-checks a handoff and a tool result in the agent panel, and verifies a refusal.
+responses with the Agents SDK. It compares the streamed and completed flight
+reply, checks the handoff and tool result in the agent panel, then verifies the
+completed refusal and failed guardrail on a second turn. To stress independent
+conversations, run `npm test --prefix e2e -- --repeat-each=6 --workers=3`.
 
 ## Live smoke
 

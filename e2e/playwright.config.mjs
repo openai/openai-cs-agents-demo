@@ -5,8 +5,11 @@ const baseURL = "http://127.0.0.1:3104";
 const manifest = new URL("../ui/.next/routes-manifest.json", import.meta.url);
 const { rewrites } = JSON.parse(readFileSync(manifest, "utf8"));
 // An ordinary build would send synthetic messages to the developer's backend.
-if (!rewrites.afterFiles.some(route => route.destination === "http://127.0.0.1:8104/chatkit")) {
-  throw new Error("Rebuild the UI with DEMO_BACKEND_PORT=8104 before testing.");
+for (const source of ["/chatkit", "/chatkit/:path*"]) {
+  const route = rewrites.afterFiles.find((rule) => rule.source === source);
+  if (route?.destination !== "http://127.0.0.1:8104" + source) {
+    throw new Error("Rebuild the UI with DEMO_BACKEND_PORT=8104 before testing.");
+  }
 }
 
 export const uiServer = {

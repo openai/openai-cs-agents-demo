@@ -13,10 +13,10 @@ from agents import (
     TResponseInputItem,
     UserError,
 )
-from agents.exceptions import AgentsException
 from agents.testing import ScriptedModel, assistant_message
 from agents.tracing.provider import DefaultTraceProvider
 from chatkit.types import (
+    ErrorEvent,
     InferenceOptions,
     ThreadItemDoneEvent,
     UserMessageItem,
@@ -140,9 +140,11 @@ def test_incomplete_check_cannot_reach_next_turn(monkeypatch, failure):
     async def conversation():
         server = AirlineServer()
         thread = await server.ensure_thread(None, {})
-        with pytest.raises(AgentsException):
-            async for _ in server.respond(thread, user_message(thread, "Cancel my flight."), {}):
-                pass
+        message = user_message(thread, "Cancel my flight.")
+        events = [event async for event in server.respond(thread, message, {})]
+        assert isinstance(events[-1], ErrorEvent)
+        assert not events[-1].allow_retry
+        assert server._state_for_thread(thread.id).input_items == []
         assert not airline.calls
         monkeypatch.setattr(jailbreak_guardrail_agent, "model", ScriptedModel([[safe]]))
         async for _ in server.respond(thread, user_message(thread, "Hi"), {}):

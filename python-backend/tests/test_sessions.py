@@ -1,6 +1,7 @@
 """Adversarial HTTP checks. Use the real ChatKit protocol without calling a model."""
 
 import asyncio
+import json
 import time
 from collections import deque
 
@@ -191,4 +192,128 @@ def test_state_stream_expires_and_releases_bounded_listener(monkeypatch):
         assert not server.has_listeners(thread.id)
 
     monkeypatch.setattr(main, "MAX_LISTENERS", 1)
+    asyncio.run(exercise())
+
+
+def test_next_proxy_validates_original_host_even_on_get(client):
+    assert client.get("/health", headers={"sec-fetch-site": "none"}).status_code == 200
+    for host in ("localhost", "127.0.0.1", "[::1]"):
+        ui = f"{host}:{main.UI_PORT}"
+        headers = {
+            "x-forwarded-host": ui,
+            "origin": f"http://{ui}",
+            "sec-fetch-site": "same-origin",
+        }
+        assert client.get(BOOTSTRAP, headers=headers).status_code == 200
+    valid = f"localhost:{main.UI_PORT}"
+    for headers in (
+        [("x-forwarded-host", "attacker.example")],
+        [("x-forwarded-host", "127.0.0.1:1")],
+        [("x-forwarded-host", valid), ("x-forwarded-host", "attacker.example")],
+        [("x-forwarded-host", valid), ("origin", f"http://127.0.0.1:{main.UI_PORT}")],
+        [("sec-fetch-site", "same-origin"), ("sec-fetch-site", "same-site")],
+        [("origin", f"http://{valid}"), ("origin", "null")],
+    ):
+        assert client.get(BOOTSTRAP, headers=headers).status_code == 403
+        assert client.post("/chatkit", headers=headers, content="{}").status_code == 403
+
+
+def test_wrong_thread_and_item_cursors_never_restart_pagination(client, monkeypatch):
+    async def no_reply(self, thread, input_user_message, context):
+        if False:
+            yield
+
+    monkeypatch.setattr(AirlineServer, "respond", no_reply)
+    first = client.get(BOOTSTRAP).json()["thread_id"]
+    second = client.get(BOOTSTRAP).json()["thread_id"]
+    chat(client, "threads.add_user_message", thread_id=first, input=MESSAGE)
+    item = chat(client, "items.list", thread_id=first).json()["data"][0]["id"]
+    assert chat(client, "items.list", thread_id=first, after=item).json()["data"] == []
+    assert chat(client, "items.list", thread_id=second, after=item).status_code == 404
+    with TestClient(main.app, base_url=URL) as other:
+        foreign = other.get(BOOTSTRAP).json()["thread_id"]
+        assert chat(other, "items.list", thread_id=foreign, after=item).status_code == 404
+        assert chat(other, "threads.list", after=first).status_code == 404
+        assert (
+            chat(other, "threads.retry_after_item", thread_id=first, item_id=item).status_code
+            == 400
+        )
+    assert chat(client, "items.list", thread_id=first).json()["data"][0]["id"] == item
+
+
+def test_bad_unicode_and_quotes_do_not_charge_or_evict(client, monkeypatch):
+    monkeypatch.setattr(main, "MAX_THREADS", 1)
+    thread_id = client.get(BOOTSTRAP).json()["thread_id"]
+    for op, params in (
+        (
+            "threads.create",
+            {"input": MESSAGE | {"content": [{"type": "input_text", "text": "\ud800"}]}},
+        ),
+        ("threads.update", {"thread_id": thread_id, "title": "\ud800"}),
+        ("threads.list", {"after": "\ud800"}),
+    ):
+        body = json.dumps({"type": op, "params": params})
+        assert (
+            client.post(
+                "/chatkit", content=body, headers={"content-type": "application/json"}
+            ).status_code
+            == 400
+        )
+    assert (
+        chat(
+            client, "threads.create", input=MESSAGE | {"quoted_text": "x" * MAX_MESSAGE_CHARS}
+        ).status_code
+        == 413
+    )
+    assert not main._run_times
+    assert chat(client, "threads.get_by_id", thread_id=thread_id).status_code == 200
+
+
+def test_stalled_and_interrupted_uploads_release_the_request(monkeypatch):
+    async def exercise():
+        session = main.Session(time.monotonic() + 60)
+
+        async def disconnect():
+            return {"type": "http.disconnect"}
+
+        async def stall():
+            await asyncio.Event().wait()
+
+        for receive in (disconnect, stall):
+            request = main.Request(
+                {"type": "http", "headers": [(b"content-type", b"application/json")]}, receive
+            )
+            with pytest.raises(main.HTTPException) as error:
+                await asyncio.wait_for(anext(main.process_operation(request, session)), timeout=1)
+            assert error.value.status_code == 408
+            assert not session.running
+
+    monkeypatch.setattr(main, "UPLOAD_SECONDS", 0)
+    asyncio.run(exercise())
+
+
+def test_thread_cap_includes_pending_chatkit_create(client, monkeypatch):
+    async def exercise():
+        session = next(iter(main._sessions.values()))
+
+        async def receive():
+            payload = {"type": "threads.create", "params": {"input": MESSAGE}}
+            return {"type": "http.request", "body": json.dumps(payload).encode()}
+
+        request = main.Request(
+            {"type": "http", "headers": [(b"content-type", b"application/json")]}, receive
+        )
+        pending = main.process_operation(request, session)
+        await anext(pending)  # Thread allocation is deferred until the stream starts.
+        try:
+            with pytest.raises(main.HTTPException) as error:
+                await session.make_room()
+            assert error.value.status_code == 429
+        finally:
+            await pending.aclose()
+        assert not session.running
+        await session.make_room()
+
+    monkeypatch.setattr(main, "MAX_THREADS", 2)
+    client.get(BOOTSTRAP)
     asyncio.run(exercise())

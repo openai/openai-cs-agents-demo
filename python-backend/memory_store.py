@@ -77,9 +77,11 @@ class MemoryStore(Store[dict[str, Any]]):
             reverse=(order == "desc"),
         )
 
-        if after:
+        if after is not None:
             index_map = {thread.id: idx for idx, thread in enumerate(threads)}
-            start = index_map.get(after, -1) + 1
+            if after not in index_map:
+                raise NotFoundError("Cursor not found")
+            start = index_map[after] + 1
         else:
             start = 0
 
@@ -121,9 +123,11 @@ class MemoryStore(Store[dict[str, Any]]):
             reverse=(order == "desc"),
         )
 
-        if after:
+        if after is not None:
             index_map = {item.id: idx for idx, item in enumerate(items)}
-            start = index_map.get(after, -1) + 1
+            if after not in index_map:
+                raise NotFoundError("Cursor not found")
+            start = index_map[after] + 1
         else:
             start = 0
 

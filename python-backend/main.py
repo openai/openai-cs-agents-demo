@@ -6,7 +6,7 @@ import os
 import secrets
 import time
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
@@ -21,6 +21,7 @@ from chatkit.types import (
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import ClientDisconnect
 
 from airline.agents import (
     booking_cancellation_agent,
@@ -50,7 +51,8 @@ MAX_ITEMS = 80
 MAX_LISTENERS = 4
 MAX_RUNS_PER_MINUTE = 30
 UI_PORT = int(os.environ.get("DEMO_UI_PORT", "3000"))
-UI_ORIGINS = {f"http://{host}:{UI_PORT}" for host in ("localhost", "127.0.0.1", "[::1]")}
+UI_HOSTS = {f"{host}:{UI_PORT}" for host in ("localhost", "127.0.0.1", "[::1]")}
+UPLOAD_SECONDS = 10
 NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -65,7 +67,8 @@ class Session:
 
     async def make_room(self) -> None:
         ids = self.server.store.thread_ids
-        if len(ids) < MAX_THREADS:
+        # ChatKit creates a new thread lazily, after it sends the stream headers.
+        if len(ids) + int(self.running) < MAX_THREADS:
             return
         for thread_id in ids:
             if not self.running and not self.server.has_listeners(thread_id):
@@ -79,16 +82,21 @@ _sessions: dict[str, Session] = {}
 _run_times: deque[float] = deque()
 
 
-async def check_origin(request: Request) -> None:
-    # The UI uses a same-origin Next.js rewrite. CORS alone would still permit simple POSTs.
+def check_origin(request: Request) -> None:
+    # Next rewrites Host to the backend address, preserving the browser-facing host here.
+    forwarded = request.headers.getlist("x-forwarded-host")
     origins = request.headers.getlist("origin")
-    if origins and (len(origins) != 1 or origins[0] not in UI_ORIGINS):
+    sites = request.headers.getlist("sec-fetch-site")
+    if len(request.headers.getlist("host")) != 1 or sites not in ([], ["same-origin"]):
         raise HTTPException(403, "Invalid origin")
-    if request.headers.get("sec-fetch-site", "same-origin") != "same-origin":
+    if forwarded and (len(forwarded) != 1 or forwarded[0] not in UI_HOSTS):
+        raise HTTPException(403, "Invalid proxy host")
+    allowed = {f"http://{host}" for host in forwarded or UI_HOSTS}
+    if origins and (len(origins) != 1 or origins[0] not in allowed):
         raise HTTPException(403, "Invalid origin")
 
 
-app = FastAPI(dependencies=[Depends(check_origin)])
+app = FastAPI()
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]"])
 
 
@@ -98,6 +106,7 @@ async def not_found(request: Request, exc: NotFoundError) -> Response:
 
 
 def lookup_session(request: Request) -> Session | None:
+    check_origin(request)
     now = time.monotonic()
     for token, session in list(_sessions.items()):
         if session.expires <= now:
@@ -141,8 +150,12 @@ async def chatkit_bootstrap(request: Request, response: Response) -> dict[str, A
 
 async def process_operation(
     request: Request, session: SessionDep
-) -> AsyncIterator[StreamingResult | NonStreamingResult]:
-    operation = await read_operation(request)
+) -> AsyncGenerator[StreamingResult | NonStreamingResult, None]:
+    try:
+        async with asyncio.timeout(min(UPLOAD_SECONDS, session.expires - time.monotonic())):
+            operation, payload = await read_operation(request)
+    except (TimeoutError, ClientDisconnect):
+        raise HTTPException(408, "Incomplete request") from None
     if session.expires <= time.monotonic():
         raise HTTPException(401, "Session expired")
     server = session.server
@@ -171,7 +184,7 @@ async def process_operation(
 
     # A request-scoped yield dependency keeps the slot until the stream closes.
     try:
-        result = await server.process(operation.model_dump_json(exclude={"metadata"}), {})
+        result = await server.process(payload, {})
         if isinstance(operation, ThreadsDeleteReq):
             server.forget_thread(operation.params.thread_id)
         yield result

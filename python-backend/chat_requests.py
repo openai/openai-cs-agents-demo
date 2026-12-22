@@ -39,7 +39,7 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-async def read_operation(request: Request) -> Operation:
+async def read_operation(request: Request) -> tuple[Operation, str]:
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
         raise HTTPException(415, "Expected application/json")
     body = bytearray()
@@ -65,7 +65,8 @@ async def read_operation(request: Request) -> Operation:
             or not "".join(part.text for part in message.content).strip()
         ):
             raise HTTPException(400, "Expected a text message")
-        if sum(len(part.text) for part in message.content) > MAX_MESSAGE_CHARS:
+        chars = sum(len(part.text) for part in message.content) + len(message.quoted_text or "")
+        if chars > MAX_MESSAGE_CHARS:
             raise HTTPException(413, "Message too long")
     elif isinstance(operation, (ThreadsListReq, ItemsListReq)):
         if operation.params.limit is not None and not 1 <= operation.params.limit <= 100:
@@ -74,4 +75,9 @@ async def read_operation(request: Request) -> Operation:
         not operation.params.title.strip() or len(operation.params.title) > 200
     ):
         raise HTTPException(400, "Invalid thread title")
-    return operation
+    # Unpaired Unicode surrogates can pass JSON parsing but fail SDK serialization.
+    # Reject them before charging the request or evicting any existing thread.
+    try:
+        return operation, operation.model_dump_json(exclude={"metadata"})
+    except ValueError:
+        raise HTTPException(400, "Invalid ChatKit request") from None

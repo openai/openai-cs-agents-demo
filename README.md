@@ -42,6 +42,8 @@ Open [http://localhost:3000](http://localhost:3000). The browser needs access to
 
 The dev script also starts the backend on port 8000. On first run, uv installs Python 3.15 if needed and creates `python-backend/.venv` from `uv.lock`.
 
+Use the demo locally with synthetic data. Each browser profile gets a one-hour session stored in memory by a single backend process. Reload the page to start a new conversation after the session expires or the backend restarts. If you change the UI port, set `DEMO_UI_PORT` to that port on the backend too.
+
 ### Run the backend alone
 
 ```bash
@@ -50,6 +52,8 @@ uv run --locked uvicorn main:app --reload --port 8000
 ```
 
 Check [http://localhost:8000/health](http://localhost:8000/health) to verify that the backend is running.
+
+For direct API tests, call `GET /chatkit/bootstrap` first and send its session cookie with subsequent ChatKit requests. A thread ID alone does not grant access. The demo has no user accounts or production authentication.
 
 ### Backend development
 

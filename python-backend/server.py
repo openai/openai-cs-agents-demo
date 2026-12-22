@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -17,13 +17,14 @@ from agents import (
     ItemHelpers,
     MessageOutputItem,
     Runner,
+    RunResultStreaming,
     ToolCallItem,
     ToolCallOutputItem,
 )
 from agents.exceptions import AgentsException, MaxTurnsExceeded
+from anyio import CancelScope
 from chatkit.agents import stream_agent_response
 from chatkit.server import ChatKitServer
-from chatkit.store import NotFoundError
 from chatkit.types import (
     Action,
     AssistantMessageContent,
@@ -158,14 +159,54 @@ class ConversationState:
     guardrails: list[GuardrailCheck] = field(default_factory=list)
 
 
+async def _agent_events(
+    context: AirlineAgentChatContext, result: RunResultStreaming
+) -> AsyncGenerator[ThreadStreamEvent]:
+    """Let ChatKit finish consuming the SDK stream even when the client disconnects."""
+    events: asyncio.Queue[ThreadStreamEvent | None] = asyncio.Queue(maxsize=1)
+    stopping = False
+
+    async def forward() -> None:
+        try:
+            # ChatKit must see guardrail exceptions to remove items it already sent.
+            async for event in stream_agent_response(context, result):
+                if not stopping:
+                    await events.put(event)
+        except BaseException:
+            result.cancel()
+            # ChatKit 1.6 leaves its second reader waiting on the context queue
+            # when the SDK raises. Wake it after the converter has exited.
+            await context.stream(ProgressUpdateEvent(text=""))
+            raise
+        finally:
+            if not stopping:
+                await events.put(None)
+
+    task = asyncio.create_task(forward())
+    try:
+        while (event := await events.get()) is not None:
+            yield event
+    finally:
+        stopping = True
+        if not task.done():
+            result.cancel()
+            if not events.empty():
+                events.get_nowait()  # release a blocked producer
+        # Uvicorn's disconnect path cancels every await in the response scope.
+        # Keep the session reserved until the converter has actually stopped.
+        with CancelScope(shield=True):
+            await asyncio.shield(task)
+
+
 class AirlineServer(ChatKitServer[dict[str, Any]]):
+    store: MemoryStore
+
     def __init__(self) -> None:
         self.store = MemoryStore()
         super().__init__(self.store)
         self._state: dict[str, ConversationState] = {}
         self._listeners: dict[str, list[asyncio.Queue]] = {}
         self._last_event_index: dict[str, int] = {}
-        self._last_snapshot: dict[str, str] = {}
 
     def _state_for_thread(self, thread_id: str) -> ConversationState:
         if thread_id not in self._state:
@@ -175,11 +216,8 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
     async def _ensure_thread(
         self, thread_id: str | None, context: dict[str, Any]
     ) -> ThreadMetadata:
-        if thread_id:
-            try:
-                return await self.store.load_thread(thread_id, context)
-            except NotFoundError:
-                pass
+        if thread_id is not None:
+            return await self.store.load_thread(thread_id, context)
         new_thread = ThreadMetadata(
             id=self.store.generate_thread_id(context), created_at=datetime.now()
         )
@@ -190,6 +228,11 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
     async def ensure_thread(self, thread_id: str | None, context: dict[str, Any]) -> ThreadMetadata:
         """Public wrapper to ensure a thread exists."""
         return await self._ensure_thread(thread_id, context)
+
+    def forget_thread(self, thread_id: str) -> None:
+        """Drop runner data when ChatKit deletes a thread without active listeners."""
+        self._state.pop(thread_id, None)
+        self._last_event_index.pop(thread_id, None)
 
     def _record_guardrails(
         self,
@@ -327,7 +370,9 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         # Only the starting agent runs input checks. A handoff can change current_agent.
         required_checks = result.current_agent.input_guardrails
         try:
-            async for event in stream_agent_response(chat_context, result):
+            stream = _agent_events(chat_context, result)
+            context["agent_stream"] = stream
+            async for event in stream:
                 if (
                     isinstance(event, ProgressUpdateEvent)
                     or getattr(event, "type", "") == "progress_update_event"
@@ -473,16 +518,13 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         }
 
     # -- Streaming state updates to UI listeners ---------------------------------
+    def has_listeners(self, thread_id: str) -> bool:
+        return bool(self._listeners.get(thread_id))
+
     def _register_listener(self, thread_id: str) -> asyncio.Queue:
-        q: asyncio.Queue = asyncio.Queue()
+        # The endpoint sends the initial snapshot. Only retain the latest update.
+        q: asyncio.Queue = asyncio.Queue(maxsize=1)
         self._listeners.setdefault(thread_id, []).append(q)
-        # Push last snapshot if available so late listeners get current state immediately.
-        last = self._last_snapshot.get(thread_id)
-        if last:
-            try:
-                q.put_nowait(last)
-            except asyncio.QueueFull:
-                pass
         return q
 
     def register_listener(self, thread_id: str) -> asyncio.Queue:
@@ -519,9 +561,7 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
             "events_delta": delta,
         }
         payload = json.dumps(payload_obj, default=str)
-        self._last_snapshot[thread.id] = payload
         for q in list(listeners):
-            try:
-                q.put_nowait(payload)
-            except asyncio.QueueFull:
-                pass
+            if q.full():
+                q.get_nowait()
+            q.put_nowait(payload)

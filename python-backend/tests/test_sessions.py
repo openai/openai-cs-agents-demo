@@ -171,6 +171,26 @@ def test_chat_stream_limits_and_cleanup(client, monkeypatch):
     assert chat(client, "threads.create", input=MESSAGE).status_code == 429
 
 
+def test_failed_turn_ends_with_a_safe_error_and_releases_the_session(client, monkeypatch):
+    from agents import Runner
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("private failure")
+
+    monkeypatch.setattr(Runner, "run_streamed", unavailable)
+    thread_id = client.get(BOOTSTRAP).json()["thread_id"]
+    response = chat(client, "threads.add_user_message", thread_id=thread_id, input=MESSAGE)
+    events = [
+        json.loads(line.removeprefix("data:"))
+        for line in response.text.splitlines()
+        if line.startswith("data:")
+    ]
+    assert events[-1]["type"] == "error"
+    assert events[-1]["allow_retry"] is False
+    assert "private failure" not in response.text
+    assert not next(iter(main._sessions.values())).running
+
+
 def test_state_stream_expires_and_releases_bounded_listener(monkeypatch):
     async def exercise():
         session = main.Session(time.monotonic() + 60)
@@ -462,6 +482,7 @@ def test_interrupted_chat_stops_background_work_before_reuse(monkeypatch, stop):
         release.set()
         await asyncio.sleep(0)
         assert stopped.is_set()
+        assert not session.server._state_for_thread(thread.id).responding
         assert drained.is_set()
         assert not session.running
         assert (await session.server.snapshot(thread.id, {}))["context"]["seat_number"] is None

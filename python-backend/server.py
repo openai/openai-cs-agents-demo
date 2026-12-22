@@ -4,10 +4,12 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 from agents import (
@@ -16,6 +18,8 @@ from agents import (
     InputGuardrailTripwireTriggered,
     ItemHelpers,
     MessageOutputItem,
+    RunItem,
+    RunItemStreamEvent,
     Runner,
     RunResultStreaming,
     ToolCallItem,
@@ -30,8 +34,10 @@ from chatkit.types import (
     AssistantMessageContent,
     AssistantMessageItem,
     ClientEffectEvent,
-    ProgressUpdateEvent,
+    ErrorEvent,
+    ThreadItemAddedEvent,
     ThreadItemDoneEvent,
+    ThreadItemRemovedEvent,
     ThreadMetadata,
     ThreadStreamEvent,
     UserMessageItem,
@@ -53,6 +59,7 @@ from airline.context import (
     create_initial_context,
     public_context,
 )
+from airline.seats import seat_code
 from memory_store import MemoryStore
 
 logger = logging.getLogger(__name__)
@@ -157,26 +164,49 @@ class ConversationState:
     current_agent_name: str = triage_agent.name
     events: list[AgentEvent] = field(default_factory=list)
     guardrails: list[GuardrailCheck] = field(default_factory=list)
+    responding: bool = False
 
 
 async def _agent_events(
-    context: AirlineAgentChatContext, result: RunResultStreaming
+    context: AirlineAgentChatContext,
+    result: RunResultStreaming,
+    on_item: Callable[[RunItem], Awaitable[None]],
 ) -> AsyncGenerator[ThreadStreamEvent]:
     """Let ChatKit finish consuming the SDK stream even when the client disconnects."""
     events: asyncio.Queue[ThreadStreamEvent | None] = asyncio.Queue(maxsize=1)
     stopping = False
 
-    async def forward() -> None:
+    # ChatKit 1.6 merges two async iterators, but if the SDK raises out of
+    # stream_events it leaves the context reader running. Finish both readers
+    # normally, then propagate the original error to respond for UI cleanup.
+    failure: Exception | None = None
+
+    async def stream_events():
+        nonlocal failure
         try:
-            # ChatKit must see guardrail exceptions to remove items it already sent.
-            async for event in stream_agent_response(context, result):
+            async for event in result.stream_events():
+                # ChatKit consumes run items without emitting a UI event. Publish
+                # them now, even if the tool or the next model call takes a while.
+                if not stopping and isinstance(event, RunItemStreamEvent):
+                    await on_item(event.item)
+                yield event
+        except asyncio.CancelledError:
+            # A provider can cancel its own operation. Preserve actual task cancellation.
+            task = asyncio.current_task()
+            if task and task.cancelling():
+                raise
+            failure = AgentsException("The agent stream was interrupted.")
+        except Exception as exc:  # noqa: BLE001 - re-raised after the converter drains
+            failure = exc
+
+    async def forward() -> None:
+        source = cast(RunResultStreaming, SimpleNamespace(stream_events=stream_events))
+        try:
+            async for event in stream_agent_response(context, source):
                 if not stopping:
                     await events.put(event)
         except BaseException:
             result.cancel()
-            # ChatKit 1.6 leaves its second reader waiting on the context queue
-            # when the SDK raises. Wake it after the converter has exited.
-            await context.stream(ProgressUpdateEvent(text=""))
             raise
         finally:
             if not stopping:
@@ -196,6 +226,9 @@ async def _agent_events(
         # Keep the session reserved until the converter has actually stopped.
         with CancelScope(shield=True):
             await asyncio.shield(task)
+    if failure is not None:
+        result.cancel()
+        raise failure
 
 
 class AirlineServer(ChatKitServer[dict[str, Any]]):
@@ -206,7 +239,6 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         super().__init__(self.store)
         self._state: dict[str, ConversationState] = {}
         self._listeners: dict[str, list[asyncio.Queue]] = {}
-        self._last_event_index: dict[str, int] = {}
 
     def _state_for_thread(self, thread_id: str) -> ConversationState:
         if thread_id not in self._state:
@@ -232,7 +264,6 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
     def forget_thread(self, thread_id: str) -> None:
         """Drop runner data when ChatKit deletes a thread without active listeners."""
         self._state.pop(thread_id, None)
-        self._last_event_index.pop(thread_id, None)
 
     def _record_guardrails(
         self,
@@ -258,20 +289,6 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
         if isinstance(val, str) and len(val) > limit:
             return val[:limit] + "…"
         return val
-
-    async def _broadcast_delta(
-        self, thread: ThreadMetadata, delta_events: list[AgentEvent]
-    ) -> None:
-        """Send a delta-only payload (used for transient progress updates)."""
-        listeners = self._listeners.get(thread.id, [])
-        if not listeners:
-            return
-        payload = json.dumps({"events_delta": [e.model_dump() for e in delta_events]}, default=str)
-        for q in list(listeners):
-            try:
-                q.put_nowait(payload)
-            except asyncio.QueueFull:
-                pass
 
     def _record_events(
         self,
@@ -316,7 +333,10 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
                     type="tool_call",
                     agent=item.agent.name,
                     content=self._truncate(tool_name or ""),
-                    metadata={"tool_args": self._truncate(_parse_tool_args(raw_args))},
+                    metadata={
+                        "call_id": getattr(item.raw_item, "call_id", None),
+                        "tool_args": self._truncate(_parse_tool_args(raw_args)),
+                    },
                     timestamp=now_ms,
                 )
                 events.append(ev)
@@ -326,173 +346,190 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
                     type="tool_output",
                     agent=item.agent.name,
                     content=self._truncate(str(item.output)),
-                    metadata={"tool_result": self._truncate(item.output)},
+                    metadata={
+                        "call_id": item.raw_item.get("call_id")
+                        if isinstance(item.raw_item, dict)
+                        else None,
+                        "tool_result": self._truncate(item.output),
+                    },
                     timestamp=now_ms,
                 )
                 events.append(ev)
 
         return events, active_agent
 
-    async def respond(
+    def respond(
         self,
         thread: ThreadMetadata,
         input_user_message: UserMessageItem | None,
         context: dict[str, Any],
-    ) -> AsyncIterator[ThreadStreamEvent]:
-        # There are no client tool results to resume in this demo. Never replay a past turn.
+    ) -> AsyncGenerator[ThreadStreamEvent]:
+        # A broken write can leave us suspended at a yield. Close the whole
+        # turn before the session is reused, including rollback and SDK cleanup.
+        stream = self._respond(thread, input_user_message, context)
+        context["agent_stream"] = stream
+        return stream
+
+    async def _respond(
+        self,
+        thread: ThreadMetadata,
+        input_user_message: UserMessageItem | None,
+        context: dict[str, Any],
+    ) -> AsyncGenerator[ThreadStreamEvent]:
+        # Never replay a past turn. This demo has no client tool results to resume.
         if input_user_message is None:
             return
         state = self._state_for_thread(thread.id)
-        user_text = _user_message_to_text(input_user_message)
-        # Only commit accepted turns to model history. ChatKit keeps the visible transcript.
-        input_items = state.input_items.copy()
-        input_items.append({"content": user_text, "role": "user"})
+        if state.responding:
+            yield ErrorEvent(message="Please wait for the current response to finish.")
+            return
 
-        previous_context = public_context(state.context)
+        user_text = _user_message_to_text(input_user_message)
+        inputs = state.input_items.copy()
+        inputs.append({"content": user_text, "role": "user"})
+
+        # A tool can change the booking before the run fails or is interrupted.
+        # Only commit the working copy and model history after a complete response.
         chat_context = AirlineAgentChatContext(
             thread=thread,
             store=self.store,
             request_context=context,
-            state=state.context,
+            state=state.context.model_copy(deep=True),
         )
-        streamed_items_seen = 0
-
-        # Tell the client which thread to bind runner updates to before streaming starts.
-        yield ClientEffectEvent(
-            name="runner_bind_thread", data={"thread_id": thread.id, "ts": time.time()}
-        )
-
-        result = Runner.run_streamed(
-            _get_agent_by_name(state.current_agent_name),
-            input_items,
-            context=chat_context,
-        )
-        # Only the starting agent runs input checks. A handoff can change current_agent.
-        required_checks = result.current_agent.input_guardrails
+        starting_agent = state.current_agent_name
+        agent = _get_agent_by_name(starting_agent)
+        result = None
+        first_event = len(state.events)
+        update = ClientEffectEvent(name="runner_state_update", data={"thread_id": thread.id})
+        error = None
+        emitted_ids: set[str] = set()
+        refusal = False
+        has_text = False
+        pending_message_id = None
+        state.guardrails = []
+        state.responding = True
+        committed = False
         try:
-            stream = _agent_events(chat_context, result)
-            context["agent_stream"] = stream
-            async for event in stream:
-                if (
-                    isinstance(event, ProgressUpdateEvent)
-                    or getattr(event, "type", "") == "progress_update_event"
-                ):
-                    # Ignore progress updates for the Runner panel; ChatKit will handle them separately.
-                    continue
-                # If this is a run-item event, convert and broadcast immediately.
-                if hasattr(event, "item"):
-                    try:
-                        run_item = event.item
-                        new_events, active_agent = self._record_events(
-                            [run_item], state.current_agent_name, thread.id
-                        )
-                        if new_events:
-                            state.events.extend(new_events)
-                            state.current_agent_name = active_agent
-                            await self._broadcast_state(thread, context)
-                            yield ClientEffectEvent(
-                                name="runner_state_update",
-                                data={"thread_id": thread.id, "ts": time.time()},
-                            )
-                            yield ClientEffectEvent(
-                                name="runner_event_delta",
-                                data={
-                                    "thread_id": thread.id,
-                                    "ts": time.time(),
-                                    "events": [e.model_dump() for e in new_events],
-                                },
-                            )
-                    except Exception:
-                        logger.exception("Failed to send a runner update")
-                yield event
-                new_items = result.new_items[streamed_items_seen:]
-                if new_items:
-                    new_events, active_agent = self._record_events(
-                        new_items, state.current_agent_name, thread.id
-                    )
-                    state.events.extend(new_events)
-                    state.current_agent_name = active_agent
-                    streamed_items_seen += len(new_items)
+            await self._broadcast_state(thread, context)
+            yield ClientEffectEvent(name="runner_bind_thread", data={"thread_id": thread.id})
+            result = Runner.run_streamed(agent, inputs, context=chat_context)
+            # Only the starting agent runs input checks, even if we hand off.
+            required_checks = result.current_agent.input_guardrails
+
+            async def record_item(item: RunItem) -> None:
+                events, state.current_agent_name = self._record_events(
+                    [item], state.current_agent_name, thread.id
+                )
+                state.events.extend(events)
+                if events and not isinstance(item, MessageOutputItem):
                     await self._broadcast_state(thread, context)
-                    yield ClientEffectEvent(
-                        name="runner_state_update",
-                        data={"thread_id": thread.id, "ts": time.time()},
-                    )
-                    yield ClientEffectEvent(
-                        name="runner_event_delta",
-                        data={
-                            "thread_id": thread.id,
-                            "ts": time.time(),
-                            "events": [e.model_dump() for e in new_events],
-                        },
-                    )
-        except MaxTurnsExceeded:
-            await self._broadcast_state(thread, context)
-        except InputGuardrailTripwireTriggered:
-            state.guardrails = self._record_guardrails(user_text, result.input_guardrail_results)
-            await self._broadcast_state(thread, context)
-            yield ClientEffectEvent(
-                name="runner_state_update",
-                data={"thread_id": thread.id, "ts": time.time()},
-            )
-            refusal = "Sorry, I can only answer questions related to airline travel."
-            yield ThreadItemDoneEvent(
-                item=AssistantMessageItem(
-                    id=self.store.generate_item_id("message", thread, context),
-                    thread_id=thread.id,
-                    created_at=datetime.now(),
-                    content=[AssistantMessageContent(text=refusal)],
-                )
-            )
-            return
-        # A nested classifier can exhaust its turns or be cancelled without a tripwire.
-        # Never carry unchecked input into a later, approved turn.
-        passed_checks = [
-            r.guardrail for r in result.input_guardrail_results if not r.output.tripwire_triggered
-        ]
-        if any(check not in passed_checks for check in required_checks):
-            raise AgentsException("Input checks did not complete.")
-        state.input_items = result.to_input_list()
-        remaining_items = result.new_items[streamed_items_seen:]
-        new_events, active_agent = self._record_events(
-            remaining_items, state.current_agent_name, thread.id
-        )
-        state.events.extend(new_events)
-        try:
-            state.current_agent_name = result.last_agent.name
-        except AgentsException:
-            state.current_agent_name = active_agent
-        state.guardrails = self._record_guardrails(user_text, result.input_guardrail_results)
+                    await chat_context.stream(update)
 
-        new_context = public_context(state.context)
-        changes = {
-            k: new_context[k] for k in new_context if previous_context.get(k) != new_context[k]
-        }
-        if changes:
-            state.events.append(
-                AgentEvent(
-                    id=uuid4().hex,
-                    type="context_update",
-                    agent=state.current_agent_name,
-                    content="",
-                    metadata={"changes": changes},
-                    timestamp=time.time() * 1000,
+            async with aclosing(_agent_events(chat_context, result, record_item)) as stream:
+                async for event in stream:
+                    if isinstance(event, (ThreadItemAddedEvent, ThreadItemDoneEvent)):
+                        emitted_ids.add(event.item.id)
+                        if isinstance(event.item, AssistantMessageItem):
+                            if isinstance(event, ThreadItemAddedEvent):
+                                pending_message_id = event.item.id
+                            else:
+                                pending_message_id = None
+                                has_text |= any(part.text.strip() for part in event.item.content)
+                    elif isinstance(event, ThreadItemRemovedEvent):
+                        emitted_ids.discard(event.item_id)
+                    yield event
+
+            # A nested classifier can exhaust its turns or be cancelled without a tripwire.
+            passed_checks = [
+                r.guardrail
+                for r in result.input_guardrail_results
+                if not r.output.tripwire_triggered
+            ]
+            if any(check not in passed_checks for check in required_checks):
+                raise AgentsException("Input checks did not complete.")
+            if not has_text:
+                # Some providers return final text without any output_item.done event.
+                if not isinstance(result.final_output, str) or not result.final_output.strip():
+                    raise ValueError("Missing assistant response")
+                message = self._message(thread, context, result.final_output, pending_message_id)
+                emitted_ids.add(message.item.id)
+                yield message
+            try:
+                state.current_agent_name = result.last_agent.name
+            except AgentsException:
+                pass  # Keep the last completed handoff.
+
+            state.guardrails = self._record_guardrails(user_text, result.input_guardrail_results)
+            previous = public_context(state.context)
+            changes = {
+                k: v for k, v in public_context(chat_context.state).items() if previous.get(k) != v
+            }
+            if changes:
+                state.events.append(
+                    AgentEvent(
+                        id=uuid4().hex,
+                        type="context_update",
+                        agent=state.current_agent_name,
+                        content="",
+                        metadata={"changes": changes},
+                        timestamp=time.time() * 1000,
+                    )
                 )
+            state.input_items = result.to_input_list()
+            state.context = chat_context.state
+            committed = True
+        except InputGuardrailTripwireTriggered as exc:
+            completed = result.input_guardrail_results if result else []
+            state.guardrails = self._record_guardrails(
+                user_text, completed or [exc.guardrail_result]
             )
-        await self._broadcast_state(thread, context)
-        yield ClientEffectEvent(
-            name="runner_state_update",
-            data={"thread_id": thread.id, "ts": time.time()},
+            refusal = True
+        except Exception as exc:  # noqa: BLE001 - sanitize SDK and provider failures at the stream boundary
+            logger.warning("Airline response failed (%s)", type(exc).__name__)
+            error = ErrorEvent(
+                message="The request took too many steps. Please try one request at a time."
+                if isinstance(exc, MaxTurnsExceeded)
+                else "I couldn't complete that request. Please try again.",
+                allow_retry=False,
+            )
+        finally:
+            if not committed:
+                del state.events[first_event:]
+                state.current_agent_name = starting_agent
+            state.responding = False
+            await self._broadcast_state(thread, context)
+        if error or refusal:
+            for item_id in emitted_ids:
+                yield ThreadItemRemovedEvent(item_id=item_id)
+        yield update
+        if refusal:
+            yield self._message(
+                thread, context, "Sorry, I can only answer questions related to airline travel."
+            )
+        elif error:
+            yield error
+        elif (
+            chat_context.seat_map
+            and chat_context.seat_map.data["confirmation_number"]
+            == state.context.confirmation_number
+            and chat_context.seat_map.data["flight_number"] == state.context.flight_number
+            and chat_context.seat_map.data["selected"]
+            == (seat_code(state.context.seat_number) if state.context.seat_number else None)
+        ):
+            # Only open the map after the run succeeds on the requested booking.
+            yield chat_context.seat_map
+
+    def _message(
+        self, thread: ThreadMetadata, context: dict[str, Any], text: str, item_id: str | None = None
+    ) -> ThreadItemDoneEvent:
+        return ThreadItemDoneEvent(
+            item=AssistantMessageItem(
+                id=item_id or self.store.generate_item_id("message", thread, context),
+                thread_id=thread.id,
+                created_at=datetime.now(),
+                content=[AssistantMessageContent(text=text)],
+            )
         )
-        if new_events:
-            yield ClientEffectEvent(
-                name="runner_event_delta",
-                data={
-                    "thread_id": thread.id,
-                    "ts": time.time(),
-                    "events": [e.model_dump() for e in new_events],
-                },
-            )
 
     async def action(
         self,
@@ -521,47 +558,26 @@ class AirlineServer(ChatKitServer[dict[str, Any]]):
     def has_listeners(self, thread_id: str) -> bool:
         return bool(self._listeners.get(thread_id))
 
-    def _register_listener(self, thread_id: str) -> asyncio.Queue:
-        # The endpoint sends the initial snapshot. Only retain the latest update.
-        q: asyncio.Queue = asyncio.Queue(maxsize=1)
-        self._listeners.setdefault(thread_id, []).append(q)
-        return q
-
     def register_listener(self, thread_id: str) -> asyncio.Queue:
-        """Public wrapper for listener registration."""
-        return self._register_listener(thread_id)
+        # The endpoint sends a fresh initial snapshot. Never replay an older
+        # cached copy after it, or let a slow client queue unlimited snapshots.
+        queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+        self._listeners.setdefault(thread_id, []).append(queue)
+        return queue
 
-    def _unregister_listener(self, thread_id: str, queue: asyncio.Queue) -> None:
+    def unregister_listener(self, thread_id: str, queue: asyncio.Queue) -> None:
         listeners = self._listeners.get(thread_id, [])
         if queue in listeners:
             listeners.remove(queue)
-        if not listeners and thread_id in self._listeners:
+        if not listeners:
             self._listeners.pop(thread_id, None)
-
-    def unregister_listener(self, thread_id: str, queue: asyncio.Queue) -> None:
-        """Public wrapper for listener cleanup."""
-        self._unregister_listener(thread_id, queue)
 
     async def _broadcast_state(self, thread: ThreadMetadata, context: dict[str, Any]) -> None:
         listeners = self._listeners.get(thread.id, [])
         if not listeners:
             return
         snap = await self.snapshot(thread.id, context)
-        # Compute delta of new events since last broadcast to reduce payloads
-        last_idx = self._last_event_index.get(thread.id, 0)
-        total_events = len(snap.get("events", []))
-        delta = (
-            snap.get("events", [])[last_idx:]
-            if total_events >= last_idx
-            else snap.get("events", [])
-        )
-        self._last_event_index[thread.id] = total_events
-        payload_obj = {
-            **snap,
-            "events_delta": delta,
-        }
-        payload = json.dumps(payload_obj, default=str)
-        for q in list(listeners):
-            if q.full():
-                q.get_nowait()
-            q.put_nowait(payload)
+        for queue in listeners:
+            if queue.full():
+                queue.get_nowait()
+            queue.put_nowait(snap)

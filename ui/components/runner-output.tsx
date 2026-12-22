@@ -64,24 +64,19 @@ function tryParseJson(value: any) {
 
 function groupRunnerEvents(events: AgentEvent[]) {
   const groups: AgentEvent[][] = [];
-  for (let i = 0; i < events.length; i++) {
-    const current = events[i];
-    if (current.type === "tool_call") {
-      const group = [current];
-      let j = i + 1;
-      while (
-        j < events.length &&
-        events[j].type === "tool_output" &&
-        events[j].agent === current.agent
-      ) {
-        group.push(events[j]);
-        j++;
+  const calls = new Map<string, AgentEvent[]>();
+  for (const event of events) {
+    const callId = event.metadata?.call_id;
+    if (callId && event.type === "tool_output") {
+      const call = calls.get(callId);
+      if (call) {
+        call.push(event);
+        continue;
       }
-      groups.push(group);
-      i = j - 1;
-      continue;
     }
-    groups.push([current]);
+    const group = [event];
+    if (callId && event.type === "tool_call") calls.set(callId, group);
+    groups.push(group);
   }
   return groups;
 }
@@ -238,7 +233,7 @@ export function RunnerOutput({ runnerEvents }: RunnerOutputProps) {
             ) : (
               groupedEvents.map((group) => {
                 const agentName = group[0]?.agent ?? "Agent";
-                const key = group.map((ev) => ev.id).join("-");
+                const key = group[0].id;
                 return (
                   <Card
                     key={key}

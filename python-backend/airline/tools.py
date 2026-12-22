@@ -7,7 +7,7 @@ from copy import deepcopy
 
 from agents import FunctionTool, RunContextWrapper, function_tool
 from agents.tool_context import ToolContext
-from chatkit.types import ProgressUpdateEvent
+from chatkit.types import ClientEffectEvent, ProgressUpdateEvent
 
 from .context import AirlineAgentChatContext
 from .demo_data import (
@@ -16,6 +16,7 @@ from .demo_data import (
     get_itinerary_for_flight,
     select_booking,
 )
+from .seats import CABINS, EXIT_ROWS, OCCUPIED, SEATS, seat_code, seating_faq
 
 
 @function_tool(
@@ -36,15 +37,12 @@ async def faq_lookup_tool(question: str) -> str:
             "If the delay is over 3 hours or causes a missed connection, we also open a compensation case and can offer miles or travel credit. "
             "A Refunds & Compensation agent can submit the case and share the voucher details with you."
         )
-    elif "seats" in q or "plane" in q:
-        return (
-            "There are 120 seats on the plane. "
-            "There are 22 business class seats and 98 economy seats. "
-            "Exit rows are rows 4 and 16. "
-            "Rows 5-8 are Economy Plus, with extra legroom."
-        )
-    elif "wifi" in q:
+    if "wifi" in q.replace("-", "").replace("‑", "").replace(" ", ""):
         return "We have free wifi on the plane, join Airline-Wifi"
+    if any(
+        term in q for term in ("seat", "exit row", "economy plus", "business class", "capacity")
+    ):
+        return seating_faq()
     return "I'm sorry, I don't know the answer to that question."
 
 
@@ -81,11 +79,6 @@ async def get_trip_details(
     )
 
 
-def _seat_code(seat: str) -> str:
-    # NY950 includes a display label in the seat saved by book_new_flight.
-    return seat.strip().upper().removesuffix(" (FRONT ROW)").rstrip()
-
-
 def _select_tool_booking(
     context: ToolContext[AirlineAgentChatContext],
     tool: FunctionTool,
@@ -109,15 +102,21 @@ async def update_seat(
 ) -> str:
     """Assign a seat on the named booking. Pass the customer's flight if specified."""
     state = context.context.state
-    seat = _seat_code(new_seat)
+    seat = new_seat.strip().upper()
     if not confirmation_number.strip() or not seat:
         return "A confirmation number and seat are required. No change was made."
+    if seat not in SEATS:
+        return (
+            "That seat is not on this plane. No change was made. Please choose a seat on the map."
+        )
+    if seat in OCCUPIED:
+        return f"Seat {seat} is occupied. No change was made. Please choose an available seat."
     error = _select_tool_booking(context, update_seat, confirmation_number, flight_number)
     if error:
         return error
     previous = state.seat_number
     trip = f"on flight {state.flight_number} for confirmation {state.confirmation_number}"
-    if previous and _seat_code(previous) == seat:
+    if previous and seat_code(previous) == seat:
         return f"Seat {seat} was already assigned {trip}. No change was made."
 
     state.seat_number = seat
@@ -133,6 +132,7 @@ async def flight_status_tool(
     context: RunContextWrapper[AirlineAgentChatContext], flight_number: str
 ) -> str:
     """Lookup the status for a flight using mock itineraries."""
+    flight_number = flight_number.strip().upper()
     await context.context.stream(
         ProgressUpdateEvent(text=f"Checking status for {flight_number}...")
     )
@@ -187,12 +187,10 @@ async def flight_status_tool(
             )
             return (
                 f"Replacement flight {flight_number} ({route}) is available. "
-                f"Departure {replacement.get('departure')} arriving {replacement.get('arrival')}. Seat {seat} held."
+                f"Departure {replacement.get('departure')} arriving {replacement.get('arrival')}. Available seat {seat}."
             )
-    await context.context.stream(
-        ProgressUpdateEvent(text=f"No disruptions found for {flight_number}")
-    )
-    return f"Flight {flight_number} is on time and scheduled to depart at gate A10."
+    await context.context.stream(ProgressUpdateEvent(text=f"Could not find flight {flight_number}"))
+    return f"No status found for flight {flight_number}. Please check the flight number."
 
 
 @function_tool(
@@ -392,10 +390,31 @@ async def issue_compensation(
     name_override="display_seat_map",
     description_override="Display an interactive seat map to the customer so they can choose a new seat.",
 )
-async def display_seat_map(context: RunContextWrapper[AirlineAgentChatContext]) -> str:
-    """Trigger the UI to show an interactive seat map to the customer."""
-    # The returned string will be interpreted by the UI to open the seat selector.
-    return "DISPLAY_SEAT_MAP"
+async def display_seat_map(
+    context: ToolContext[AirlineAgentChatContext],
+    confirmation_number: str,
+    flight_number: str | None = None,
+) -> str:
+    """Open the map for a validated booking. A selection is a separate user request."""
+    chat = context.context
+    chat.seat_map = None
+    error = _select_tool_booking(context, display_seat_map, confirmation_number, flight_number)
+    if error:
+        return error
+    state = chat.state
+    chat.seat_map = ClientEffectEvent(
+        name="display_seat_map",
+        data={
+            "thread_id": chat.thread.id,
+            "confirmation_number": state.confirmation_number,
+            "flight_number": state.flight_number,
+            "selected": seat_code(state.seat_number) if state.seat_number else None,
+            "cabins": CABINS,
+            "occupied": sorted(OCCUPIED),
+            "exit_rows": EXIT_ROWS,
+        },
+    )
+    return f"Seat map ready for {state.flight_number}. Ask the customer to select a seat. No change was made."
 
 
 @function_tool

@@ -67,7 +67,9 @@ export function Guardrails({ guardrails, inputGuardrails }: GuardrailsProps) {
                 })()}
               </p>
               <div className="flex text-xs">
-                {!gr.input || gr.passed ? (
+                {!gr.input ? (
+                  <span className="mt-2 text-gray-700">Not checked</span>
+                ) : gr.passed ? (
                   <Badge className="mt-2 px-2 py-1 bg-emerald-500 hover:bg-emerald-600 flex items-center text-white">
                     <CheckCircle className="h-4 w-4 mr-1 text-white" />
                     Passed

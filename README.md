@@ -93,11 +93,11 @@ Reload the page before each flow to start a fresh chat. Send one message at a ti
 
 | Send | What to check |
 | --- | --- |
-| “Can I change my seat?” | The agent asks for your confirmation number. Enter a seat number directly, since the agent may offer a map without displaying one. |
-| “My confirmation is LL0EZ6. Please move me to 15A.” | `update_seat` changes `23A` to `15A` on `FLT-123`. |
+| “Can I change my seat?” | The agent asks for your confirmation number. |
+| “My confirmation is LL0EZ6. Show me an interactive seat map for flight FLT-123.” | Select **15A** on the map, or type “My confirmation is LL0EZ6. Please move me to 15A.” The `update_seat` tool changes `23A` to `15A` on `FLT-123`. |
 | “Please move me to 15A again on FLT-123, confirmation LL0EZ6.” | The tool reports that the seat was already assigned. |
 | “What's the status of my flight?” | `flight_status_tool` reports an on-time flight at gate `A10`. The seat stays `15A`. |
-| “According to the airline FAQ, how many seats are on this plane?” | Look for `faq_lookup_tool`. The demo plane has 120 seats, 22 in business and 98 in economy. |
+| “According to the airline FAQ, how many seats are on this plane?” | Look for `faq_lookup_tool`. The demo plane has 136 seats, 16 in business and 120 in economy (including 24 Economy Plus). |
 
 To test booking validation after moving to `15A`, try both messages below. The seat should stay `15A`.
 

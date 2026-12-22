@@ -32,8 +32,9 @@ export interface AgentEvent {
   metadata?: {
     source_agent?: string
     target_agent?: string
+    call_id?: string
     tool_name?: string
-    tool_args?: Record<string, any>
+    tool_args?: unknown
     tool_result?: any
     context_key?: string
     context_value?: any

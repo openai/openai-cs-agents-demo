@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 from chatkit.agents import AgentContext
+from chatkit.types import ClientEffectEvent
 from pydantic import BaseModel, PrivateAttr
 
 
@@ -70,6 +71,7 @@ class AirlineAgentChatContext(AgentContext[dict]):
     """
 
     state: AirlineAgentContext
+    seat_map: ClientEffectEvent | None = None
 
 
 def create_initial_context() -> AirlineAgentContext:

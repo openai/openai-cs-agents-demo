@@ -65,6 +65,8 @@ def flight_information_instructions(
     return (
         f"{RECOMMENDED_PROMPT_PREFIX}\n"
         "You are the Flight Information Agent. Provide status, connection risk, and quick options to keep trips on track.\n"
+        "For general cabin layout, seat counts, Wi-Fi, or policy questions about this flight, "
+        "hand off to the FAQ Agent immediately instead of looking up flight status.\n"
         f"1. The confirmation number is {confirmation} and the flight number is {flight}. "
         "If either is missing, infer from context or ask once; do not block if you have hydrated data.\n"
         "2. Use flight_status_tool immediately to share current status and note if delays will cause a missed connection.\n"
@@ -192,7 +194,7 @@ triage_agent.handoffs = [
 ]
 faq_agent.handoffs.append(triage_agent)
 seat_special_services_agent.handoffs.extend([refunds_compensation_agent, triage_agent])
-flight_information_agent.handoffs.extend([booking_cancellation_agent, triage_agent])
+flight_information_agent.handoffs.extend([booking_cancellation_agent, faq_agent, triage_agent])
 booking_cancellation_agent.handoffs.extend(
     [
         seat_special_services_agent,

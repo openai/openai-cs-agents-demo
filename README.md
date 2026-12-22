@@ -36,16 +36,18 @@ load_dotenv()
 
 ### Install dependencies
 
-Install the dependencies for the backend by running the following commands:
+The backend is tested on Python 3.12. Run these commands from the repository root.
 
 ```bash
 cd python-backend
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.txt
 ```
 
-For the UI, you can run:
+To update the backend dependencies, edit the direct dependencies in `python-backend/requirements.in` as needed. From `python-backend`, run the [uv](https://docs.astral.sh/uv/) command at the top of `requirements.txt` with `--upgrade` to refresh the pins and hashes.
+
+For the UI, start from the repository root in a separate terminal.
 
 ```bash
 cd ui

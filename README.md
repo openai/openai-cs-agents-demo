@@ -18,7 +18,7 @@ It is composed of two parts:
 
 The demo makes real OpenAI API calls and uses [fictional bookings](python-backend/airline/demo_data.py). Keep both servers private and use only sample data. Anyone who can reach the backend can start a session and use your API budget.
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and, for the UI, [Node.js](https://nodejs.org/) 22.13 or a newer LTS release with npm. Start each example from the repository root.
+The demo supports **Node.js 26.x LTS** with npm and **Python 3.15.x** only. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) to manage Python and [Node.js](https://nodejs.org/) for the UI. If you use nvm, run `nvm install` from the repository root to select the version in `.nvmrc`. Start each example from the repository root.
 
 ### Set your OpenAI API key
 
@@ -71,6 +71,26 @@ Use the same absolute path on local disk for all workers. Protect the directory 
 
 If chat fails to load, check that `/chatkit/bootstrap` on the UI origin sets a session cookie and returns a thread ID. Verify that the browser can load the hosted ChatKit script and that subsequent requests send the cookie.
 
+### Continuous integration
+
+On every pull request and push to `main`, [CI](.github/workflows/ci.yml) checks Python and TypeScript in parallel. Both jobs check lint rules, formatting and types, then run unit tests. Once they pass, CI builds the UI, runs the [offline browser tests](e2e/README.md) and audits the locked dependencies. These checks require no OpenAI API key.
+
+### UI development
+
+The UI, build configuration and tests use TypeScript 7 and ES modules. Use `.ts` or `.tsx` files with `import` and `export`. Node.js 26 runs the tests directly. Biome enforces these conventions and formats the UI.
+
+```bash
+cd ui
+npm ci
+npm run check
+npm test
+npm run build
+```
+
+Run `npm run format` to format files. `npm run check` checks formatting, lint rules, import order and types without rewriting source files. Run `npm run format:check`, `npm run lint` or `npm run typecheck` for individual checks.
+
+Run `npm outdated` to check for newer direct dependencies. Commit changes to `package.json` and `package-lock.json` together.
+
 ### Backend development
 
 These checks run without an API key.
@@ -78,10 +98,10 @@ These checks run without an API key.
 ```bash
 cd python-backend
 uv sync --locked
-uv run ruff check
-uv run ruff format --check
-uv run ty check
-uv run pytest
+uv run --locked ruff check
+uv run --locked ruff format --check
+uv run --locked ty check
+uv run --locked pytest
 ```
 
 Use `uv run ruff format` to format the code. Add runtime dependencies with `uv add` and development tools with `uv add --dev`. Run `uv lock --upgrade` to refresh the pinned versions and hashes. Commit changes to `pyproject.toml` and `uv.lock` together.

@@ -1,6 +1,6 @@
 # Browser checks
 
-Use Node 24 and uv. Run these commands at the repository root in a shell without
+Use Node 26 and uv. Run these commands at the repository root in a shell without
 an API key. Setup downloads dependencies, Chromium and any fonts needed by Next.
 The browser test itself runs offline.
 
@@ -8,10 +8,14 @@ The browser test itself runs offline.
 uv sync --directory python-backend --locked
 npm ci --prefix ui --ignore-scripts
 npm ci --prefix e2e --ignore-scripts
+npm run --prefix ui check:e2e
 e2e/node_modules/.bin/playwright install --only-shell chromium
 DEMO_BACKEND_PORT=8104 npm run --prefix ui build
 npm test --prefix e2e
 ```
+
+The browser tests share the UI's Biome and TypeScript tools. Run
+`npm run --prefix ui format -- ../e2e` to format both projects.
 
 Playwright starts the production UI on 127.0.0.1:3104 and FastAPI on
 127.0.0.1:8104. Keep both ports free. Next saves the proxy destination at build

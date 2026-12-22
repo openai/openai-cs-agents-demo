@@ -112,7 +112,7 @@ def _parse_tool_args(raw_args: Any) -> Any:
     if isinstance(raw_args, str):
         try:
             return json.loads(raw_args)
-        except (ValueError, RecursionError):
+        except ValueError, RecursionError:
             return raw_args
     return raw_args
 

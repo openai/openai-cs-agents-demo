@@ -231,11 +231,11 @@ async def chatkit_bootstrap(request: Request, response: Response) -> dict[str, A
 
 async def process_operation(
     request: Request, session: SessionDep
-) -> AsyncGenerator[StreamingResult | NonStreamingResult, None]:
+) -> AsyncGenerator[StreamingResult | NonStreamingResult]:
     try:
         async with asyncio.timeout(min(UPLOAD_SECONDS, session.expires - time.monotonic())):
             operation, payload = await read_operation(request)
-    except (TimeoutError, ClientDisconnect):
+    except TimeoutError, ClientDisconnect:
         raise HTTPException(408, "Incomplete request") from None
     if session.expires <= time.monotonic():
         raise HTTPException(401, "Session expired")
@@ -321,7 +321,7 @@ async def chatkit_state(thread_id: str, session: SessionDep, response: Response)
     return await session.server.snapshot(thread_id, {})
 
 
-async def subscribe(thread_id: str, session: SessionDep) -> AsyncGenerator[AirlineServer, None]:
+async def subscribe(thread_id: str, session: SessionDep) -> AsyncGenerator[AirlineServer]:
     store = session.server.store
     # Reuse a bounded set of paths. Unix file locks leave their inode on disk.
     for slot in range(MAX_LISTENERS):

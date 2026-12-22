@@ -120,7 +120,7 @@ class SQLiteStore(Store[Context]):
     @asynccontextmanager
     async def pending_turn(
         self, thread_id: str, context: Context
-    ) -> AsyncGenerator[Iterable[tuple], None]:
+    ) -> AsyncGenerator[Iterable[tuple]]:
         # A session has one writer. Clear abandoned previews before reusing the
         # publisher lock. In-memory previews disappear with their process.
         if self.database.shared:

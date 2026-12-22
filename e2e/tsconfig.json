@@ -1,0 +1,9 @@
+{
+  "extends": "../ui/tsconfig.json",
+  "compilerOptions": {
+    "typeRoots": ["../ui/node_modules/@types"],
+    "tsBuildInfoFile": "../ui/.next/cache/e2e.tsbuildinfo"
+  },
+  "include": ["**/*.ts", "**/*.tsx"],
+  "exclude": ["node_modules", "test-results"]
+}

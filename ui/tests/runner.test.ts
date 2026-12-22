@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fetchBootstrapState, parseSnapshot } from "../lib/api.ts";
+import { fetchBootstrapState, parseSnapshot, type ThreadState } from "../lib/api.ts";
 
 const snapshot = {
   thread_id: "thr_a",
@@ -9,7 +9,7 @@ const snapshot = {
   context: {},
   events: [],
   guardrails: [],
-};
+} satisfies ThreadState<number>;
 
 test("reject incomplete snapshots before rendering the panel", () => {
   assert.throws(() => parseSnapshot({ thread_id: "thr_a" }), /Invalid conversation state/);
@@ -18,19 +18,31 @@ test("reject incomplete snapshots before rendering the panel", () => {
 test("runner events and guardrail timestamps are parsed once", () => {
   const state = parseSnapshot({
     ...snapshot,
-    events: [{ id: "handoff", timestamp: 10 }],
-    guardrails: [{ id: "guard", timestamp: 20 }],
-  });
+    events: [
+      { id: "handoff", type: "handoff", agent: "Triage Agent", content: "Transfer", timestamp: 10 },
+    ],
+    guardrails: [
+      {
+        id: "guard",
+        name: "relevance",
+        input: "Flight status",
+        reasoning: "Travel",
+        passed: true,
+        timestamp: 20,
+      },
+    ],
+  } satisfies ThreadState<number>);
   assert.equal(state.events[0].timestamp.getTime(), 10);
   assert.equal(state.guardrails[0].timestamp.getTime(), 20);
 });
 
 test("concurrent bootstraps share a session and a failed request can be retried", async (t) => {
-  const request = t.mock.method(globalThis, "fetch", async (_, options) => {
-    assert.equal(options.credentials, "same-origin");
-    assert.equal(options.cache, "no-store");
+  const mockFetch: typeof fetch = async (_, options) => {
+    assert.equal(options?.credentials, "same-origin");
+    assert.equal(options?.cache, "no-store");
     return Response.json(snapshot);
-  });
+  };
+  const request = t.mock.method(globalThis, "fetch", mockFetch);
   request.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }));
   const pending = fetchBootstrapState();
   assert.equal(pending, fetchBootstrapState());
@@ -43,7 +55,7 @@ test("the proxy supports a configured backend with a base path", async () => {
   const saved = process.env.CHATKIT_BACKEND_URL;
   try {
     process.env.CHATKIT_BACKEND_URL = "https://api.example.org/demo/";
-    const { default: config } = await import("../next.config.mjs");
+    const { default: config } = await import("../next.config.ts");
     assert.deepEqual(await config.rewrites(), [
       { source: "/chat", destination: "https://api.example.org/demo/chat" },
       { source: "/chatkit", destination: "https://api.example.org/demo/chatkit" },

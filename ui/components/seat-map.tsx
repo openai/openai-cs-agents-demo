@@ -26,7 +26,7 @@ export function isSeatMap(data?: Record<string, unknown>): data is SeatMapData {
         typeof cabin?.name === "string" &&
         typeof cabin.letters === "string" &&
         Array.isArray(cabin.rows) &&
-        cabin.rows.every(Number.isInteger)
+        cabin.rows.every(Number.isInteger),
     )
   );
 }
@@ -40,7 +40,8 @@ interface SeatMapProps {
 export function SeatMap({ map, onSelect, onDismiss }: SeatMapProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    const el = dialog.current!;
+    const el = dialog.current;
+    if (!el) return;
     el.showModal();
     return () => el.close();
   }, []);
@@ -58,7 +59,7 @@ export function SeatMap({ map, onSelect, onDismiss }: SeatMapProps) {
             <h3 id="seat-map-title" className="font-semibold">
               Choose a seat on {map.flight_number}
             </h3>
-            <button className="text-sm text-blue-700 underline" onClick={onDismiss}>
+            <button type="button" className="text-sm text-blue-700 underline" onClick={onDismiss}>
               Close
             </button>
           </div>
@@ -68,9 +69,9 @@ export function SeatMap({ map, onSelect, onDismiss }: SeatMapProps) {
             Choose an available seat to request a change.
           </p>
           <div className="flex gap-3 text-xs">
-            <span className="rounded bg-emerald-100 px-2 py-1">Available</span>
-            <span className="rounded bg-gray-200 px-2 py-1">Occupied</span>
-            <span className="rounded bg-yellow-100 px-2 py-1">Exit row</span>
+            <span className="rounded-sm bg-emerald-100 px-2 py-1">Available</span>
+            <span className="rounded-sm bg-gray-200 px-2 py-1">Occupied</span>
+            <span className="rounded-sm bg-yellow-100 px-2 py-1">Exit row</span>
           </div>
         </header>
         <div className="overflow-auto px-3 pb-4">
@@ -94,13 +95,14 @@ export function SeatMap({ map, onSelect, onDismiss }: SeatMapProps) {
                           : "bg-emerald-100 hover:bg-emerald-200";
                     return (
                       <button
+                        type="button"
                         key={seat}
                         disabled={occupied || current}
                         aria-label={`Seat ${seat}`}
                         aria-current={current}
                         aria-description={occupied ? "Occupied" : exit ? "Exit row" : undefined}
                         onClick={() => onSelect(seat)}
-                        className={`h-9 w-9 rounded text-sm font-medium disabled:cursor-not-allowed ${color} ${index === letters.length / 2 ? "ml-4" : ""}`}
+                        className={`h-9 w-9 rounded-sm text-sm font-medium disabled:cursor-not-allowed ${color} ${index === letters.length / 2 ? "ml-4" : ""}`}
                       >
                         {letter}
                       </button>

@@ -1,6 +1,6 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 
-async function ask(page, question) {
+async function ask(page: Page, question: string) {
   await page.goto("/");
   await expect(page.getByText("Triage Agent", { exact: true })).toBeVisible();
   const chat = page.frameLocator("openai-chatkit iframe");

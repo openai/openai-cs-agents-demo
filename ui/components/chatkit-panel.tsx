@@ -84,7 +84,9 @@ export function ChatKitPanel({
       setError(false);
     },
     onThreadChange: ({ threadId }) => {
-      if (threadId !== initialThreadId) setShowWelcome(false);
+      if (threadId === activeThread.current) return;
+      setShowWelcome(false);
+      setError(false);
       activeThread.current = threadId;
       pendingMap.current = null;
       setSeatMap(null);

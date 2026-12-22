@@ -13,12 +13,18 @@ export interface ThreadState {
 }
 
 async function fetchSnapshot(path: string, signal?: AbortSignal): Promise<ThreadState> {
-  const response = await sessionFetch(path, { signal });
+  const timeout = AbortSignal.timeout(15000);
+  const response = await sessionFetch(path, {
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
   if (!response.ok) throw new Error("Could not load conversation state");
   const data = await response.json();
   if (
     typeof data?.thread_id !== "string" ||
     !data.thread_id ||
+    typeof data.current_agent !== "string" ||
+    !data.context ||
+    typeof data.context !== "object" ||
     !Array.isArray(data.agents) ||
     !Array.isArray(data.events) ||
     !Array.isArray(data.guardrails)

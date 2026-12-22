@@ -16,7 +16,7 @@ It is composed of two parts:
 
 ## How to use
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and, for the UI, [Node.js](https://nodejs.org/) with npm. Start each example from the repository root.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and, for the UI, [Node.js](https://nodejs.org/) 22.13 or a newer LTS release with npm. Start each example from the repository root.
 
 ### Set your OpenAI API key
 

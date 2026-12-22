@@ -11,7 +11,7 @@
     "typecheck": "next typegen && tsc --noEmit"
   },
   "engines": {
-    "node": ">=20.9.0"
+    "node": "^22.13.0 || >=23.5.0"
   },
   "dependencies": {
     "@openai/chatkit-react": "^1.6.1",
@@ -29,7 +29,7 @@
     "@types/node": "^22.20.8",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "concurrently": "^9.2.5",
+    "concurrently": "^10.1.0",
     "postcss": "^8.5.35",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2"

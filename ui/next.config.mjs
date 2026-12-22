@@ -1,6 +1,9 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   devIndicators: false,
+  // Keep next dev from creating or rewriting AGENTS.md in the checkout.
+  agentRules: false,
+  experimental: { agentUpgrade: false },
   // Proxy /chat requests to the backend server
   async rewrites() {
     return [

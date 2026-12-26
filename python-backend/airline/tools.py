@@ -235,12 +235,14 @@ async def get_matching_flights(
         if (origin is None or origin.lower() in opt.get("origin", "").lower())
         and (destination is None or destination.lower() in opt.get("destination", "").lower())
     ]
-    final_options = filtered or options
     await context.context.stream(
-        ProgressUpdateEvent(text=f"Found {len(final_options)} matching flight option(s)")
+        ProgressUpdateEvent(text=f"Found {len(filtered)} matching flight option(s)")
     )
+    if not filtered:
+        return "No matching flights found for this route."
+
     lines = []
-    for opt in final_options:
+    for opt in filtered:
         lines.append(
             f"{opt.get('flight_number')} {opt.get('origin')} -> {opt.get('destination')} "
             f"dep {opt.get('departure')} arr {opt.get('arrival')} | seat {opt.get('seat', 'auto-assign')} | {opt.get('note', '')}"

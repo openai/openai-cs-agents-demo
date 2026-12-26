@@ -14,6 +14,7 @@ from airline.tools import (
     display_seat_map,
     faq_lookup_tool,
     flight_status_tool,
+    get_matching_flights,
     update_seat,
 )
 from memory_store import MemoryStore
@@ -110,6 +111,19 @@ class InventoryTests(IsolatedAsyncioTestCase):
                 self.assertIn("No change", result)
                 self.assertIsNone(self.chat.seat_map)
                 self.assertEqual(self.chat.state, create_initial_context())
+
+    async def test_rebooking_respects_route_filters(self):
+        self.chat.state.scenario = "disrupted"
+        for filters in ({"origin": "JFK", "destination": "SEA"}, {"origin": "LAX"}):
+            with self.subTest(filters=filters):
+                result = await self.invoke(get_matching_flights, **filters)
+                self.assertEqual(result, "No matching flights found for this route.")
+
+        for filters in ({}, {"origin": "jfk", "destination": "Austin"}):
+            with self.subTest(filters=filters):
+                result = await self.invoke(get_matching_flights, **filters)
+                self.assertIn("NY950", result)
+                self.assertIn("NY982", result)
 
     async def test_rebooked_map_marks_the_actual_seat_code(self):
         await self.invoke(book_new_flight, flight_number="NY950")

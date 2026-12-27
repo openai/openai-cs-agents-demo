@@ -263,23 +263,22 @@ async def book_new_flight(
     context: RunContextWrapper[AirlineAgentChatContext], flight_number: str | None = None
 ) -> str:
     """Book a replacement flight using mock inventory and update context."""
-    await context.context.stream(ProgressUpdateEvent(text="Booking replacement flight..."))
     ctx_state = context.context.state
-    scenario_key, itinerary = active_itinerary(ctx_state)
-    apply_itinerary_defaults(ctx_state, scenario_key=scenario_key)
-    options = itinerary.get("rebook_options", [])
-    selection = None
-    if flight_number:
+    # Resolving an itinerary can set the scenario before we validate the requested flight.
+    scenario_key, itinerary = active_itinerary(ctx_state.model_copy())
+    options = itinerary["rebook_options"]
+    if flight_number is None:
+        selection = options[0] if options else None
+    else:
+        requested = flight_number.strip().upper()
         selection = next(
-            (
-                opt
-                for opt in options
-                if opt.get("flight_number", "").lower() == flight_number.lower()
-            ),
-            None,
+            (opt for opt in options if opt["flight_number"].upper() == requested), None
         )
-    if selection is None and options:
-        selection = options[0]
+        if selection is None:
+            return "That flight is not available for rebooking. No change was made."
+
+    await context.context.stream(ProgressUpdateEvent(text="Booking replacement flight..."))
+    apply_itinerary_defaults(ctx_state, scenario_key=scenario_key)
     if selection is None:
         seat = ctx_state.seat_number or "auto-assign"
         confirmation = ctx_state.confirmation_number or "".join(
@@ -287,10 +286,7 @@ async def book_new_flight(
         )
         ctx_state.confirmation_number = confirmation
         await context.context.stream(ProgressUpdateEvent(text="Booked placeholder flight"))
-        return (
-            f"Booked flight {flight_number or 'TBD'} with confirmation {confirmation}. "
-            f"Seat assignment: {seat}."
-        )
+        return f"Booked flight TBD with confirmation {confirmation}. Seat assignment: {seat}."
     segments = ctx_state.itinerary or deepcopy(itinerary["segments"])
     updated_itinerary = [
         seg

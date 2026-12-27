@@ -72,6 +72,8 @@ class AirlineAgentChatContext(AgentContext[dict]):
 
     state: AirlineAgentContext
     seat_map: ClientEffectEvent | None = None
+    # Shared across handoffs for one turn. The next customer message starts a fresh context.
+    rebooking_blocked: bool = False
 
 
 def create_initial_context() -> AirlineAgentContext:

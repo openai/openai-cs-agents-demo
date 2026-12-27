@@ -225,6 +225,52 @@ def test_missed_connection_includes_baggage_help_and_a_final_reply(workers):
     assert state["context"]["vouchers"]
 
 
+@pytest.mark.parametrize(
+    "rejected",
+    [
+        {"flight_number": "NY999"},
+        {"flight": "NY999"},
+        {"flight_number": "NY982", "confirmation_number": "LL0EZ6"},
+        '{"flight_number":"NY999","flight_number":null}',
+        {"flight_number": 982},
+        '{"flight_number":',
+        "",
+    ],
+)
+def test_rebooking_waits_for_customer_after_rejection(workers, rejected):
+    client, _, second = workers
+    original = client.get("/chatkit/bootstrap").json()
+    thread_id = original["thread_id"]
+    params = {"thread_id": thread_id}
+    model = ScriptedModel(
+        [
+            [function_call(handoff(booking_cancellation_agent).tool_name, {}, call_id="transfer")],
+            [function_call("book_new_flight", rejected, call_id="request")],
+            [function_call("book_new_flight", {"flight_number": None}, call_id="automatic")],
+            [function_call("book_new_flight", {"flight_number": "NY950"}, call_id="alternate")],
+            [assistant_message("Which flight would you like instead?")],
+        ]
+    )
+    events = send(client, thread_id, "Only rebook me on NY999.", model)
+    assert not any(event["type"] == "progress_update" for event in events)
+    state = client.get("/chatkit/state", params=params).json()
+    assert state["context"] == original["context"]
+    results = [e["content"] for e in state["events"] if e["type"] == "tool_output"]
+    assert len(results) == 3
+    assert all("No change" in result for result in results)
+
+    main.database = second
+    follow_up = ScriptedModel(
+        [
+            [function_call("book_new_flight", {"flight_number": "NY982"}, call_id="choice")],
+            [assistant_message("Booked NY982.", item_id="done")],
+        ]
+    )
+    send(client, thread_id, "Please book NY982 instead.", follow_up)
+    updated = client.get("/chatkit/state", params=params).json()
+    assert updated["context"]["flight_number"] == "NY982"
+
+
 def test_turn_limit_explains_why_the_run_stopped(workers):
     client, _, _ = workers
     thread_id = client.get("/chatkit/bootstrap").json()["thread_id"]

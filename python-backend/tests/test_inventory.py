@@ -1,6 +1,7 @@
 import json
 from datetime import datetime
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from agents.tool_context import ToolContext
 from chatkit.types import ThreadMetadata
@@ -21,13 +22,16 @@ from memory_store import MemoryStore
 
 
 class InventoryTests(IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.chat = AirlineAgentChatContext(
+    def new_chat(self):
+        return AirlineAgentChatContext(
             thread=ThreadMetadata(id="test", created_at=datetime.now()),
             store=MemoryStore(),
             request_context={},
             state=create_initial_context(),
         )
+
+    def setUp(self):
+        self.chat = self.new_chat()
 
     async def invoke(self, tool, **kwargs):
         args = json.dumps(kwargs)
@@ -153,14 +157,38 @@ class InventoryTests(IsolatedAsyncioTestCase):
             ("on_time", "NY982"),
         ):
             with self.subTest(scenario=scenario, flight=flight):
-                self.chat.state = create_initial_context()
+                self.chat = self.new_chat()
                 if scenario:
                     apply_itinerary_defaults(self.chat.state, scenario)
                 before = self.chat.state.model_copy(deep=True)
-                result = await self.invoke(book_new_flight, flight_number=flight)
+                with patch.object(AirlineAgentChatContext, "stream") as stream:
+                    result = await self.invoke(book_new_flight, flight_number=flight)
+                stream.assert_not_awaited()
                 self.assertIn("not available", result)
                 self.assertIn("No change", result)
                 self.assertEqual(self.chat.state, before)
+
+    async def test_rebooking_infers_missing_scenario_without_resetting_the_trip(self):
+        for args in ({}, {"flight_number": None}, {"flight_number": "NY982"}):
+            with self.subTest(args=args):
+                self.chat.state = create_initial_context()
+                state = self.chat.state
+                apply_itinerary_defaults(state, "disrupted")
+                state.scenario = None
+                state.compensation_case_id = "CMP-1234"
+                state.vouchers = ["Hotel"]
+                state.special_service_note = "front row"
+                state.seat_number = "1A"
+
+                await self.invoke(book_new_flight, **args)
+
+                self.assertEqual(state.scenario, "disrupted")
+                self.assertEqual(state.flight_number, args.get("flight_number") or "NY950")
+                self.assertEqual(state.compensation_case_id, "CMP-1234")
+                self.assertEqual(state.vouchers, ["Hotel"])
+                assert state.itinerary
+                self.assertEqual(state.itinerary[0]["special_service_note"], "front row")
+                self.assertEqual(state.itinerary[0]["seat"], "1A")
 
     async def test_rebooked_map_marks_the_actual_seat_code(self):
         await self.invoke(book_new_flight, flight_number="NY950")
